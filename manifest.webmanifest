@@ -1,0 +1,21 @@
+{
+  "name": "Motion Bowling Lab · Контроллер",
+  "short_name": "Motion Bowling",
+  "description": "Датчики движения iPhone как контроллер боулинга на телевизоре",
+  "id": "./",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "lang": "ru",
+  "background_color": "#101621",
+  "theme_color": "#101621",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
