@@ -42,3 +42,7 @@ node --test tests/motion-core.test.mjs
 ## GitHub Pages
 
 Settings → Pages → Deploy from a branch → main / (root). Установка через App Store не нужна.
+
+## GitHub Pages diagnostics
+
+If the site displays GitHub's `There isn't a GitHub Pages site here` page, open **Settings → Pages** and verify that the publishing source is **Deploy from a branch**, branch **main**, folder **/(root)**, then click **Save**. Check **Actions** for a successful `pages-build-deployment` run before testing the PWA. The controller files already live in the repository root.
