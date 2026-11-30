@@ -569,9 +569,9 @@ struct FivePointSight {
 
             // Adaptive low-pass filter: suppress tiny AR visual-position noise,
             // while keeping deliberate sideways movements responsive.
-            let now = frame.timestamp
-            let dt = previousARFrameTime.map { min(max(now - $0, 1.0 / 120.0), 0.1) } ?? (1.0 / 60.0)
-            previousARFrameTime = now
+            let sampleTime = frame.timestamp
+            let dt = previousARFrameTime.map { min(max(sampleTime - $0, 1.0 / 120.0), 0.1) } ?? (1.0 / 60.0)
+            previousARFrameTime = sampleTime
             let filteredRight: Double
             if stabilizeLateralMotion {
                 let old = smoothedLateralMeters ?? rightMeters
