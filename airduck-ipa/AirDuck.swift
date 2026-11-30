@@ -28,6 +28,134 @@ enum AimDiagnosticMode: String, CaseIterable {
 // Calibrates the player's subjective physical sight line to TV coordinates.
 // The four outer points determine scale, skew and rotation; the center
 // anchors the transform. No hardcoded room distance or television size.
+
+// Derived from the bounded angular-rate prediction idea documented by
+// maximgladkov/gyro-aim (MIT). This is a Swift implementation for CoreMotion,
+// not the browser orientation-fusion pipeline. No heading correction is applied.
+enum AimResponseProfile: String, CaseIterable {
+    case baseline = "Исходный"
+    case sharp = "Резкий"
+    case experimental = "Максимум"
+
+    var leadMs: Double {
+        switch self {
+        case .baseline: return 0
+        case .sharp: return 12
+        case .experimental: return 24
+        }
+    }
+
+    var gain: Double {
+        switch self {
+        case .baseline: return 1
+        case .sharp: return 1.12
+        case .experimental: return 1.24
+        }
+    }
+}
+
+private struct MotionAngleSample {
+    let time: CFTimeInterval
+    let yaw: Double
+    let pitch: Double
+}
+
+private struct AngularPrediction {
+    let yawRate: Double
+    let pitchRate: Double
+    let quality: Double
+    let newestTime: CFTimeInterval
+}
+
+private struct AngularRatePredictor {
+    private var history: [MotionAngleSample] = []
+    private var previousWrappedYaw: Double?
+    private var continuousYaw = 0
+    private(set) var prediction: AngularPrediction?
+
+    mutating func reset() {
+        history.removeAll(keepingCapacity: true)
+        previousWrappedYaw = nil
+        continuousYaw = 0
+        prediction = nil
+    }
+
+    mutating func ingest(yaw: Double, pitch: Double, time: CFTimeInterval) {
+        guard yaw.isFinite, pitch.isFinite, time.isFinite else {
+            reset()
+            return
+        }
+        if let last = history.last, (time <= last.time || time - last.time > 0.09) {
+            reset()
+        }
+        if let previous = previousWrappedYaw {
+            continuousYaw += atan2(sin(yaw - previous), cos(yaw - previous))
+        } else {
+            continuousYaw = yaw
+        }
+        previousWrappedYaw = yaw
+        history.append(MotionAngleSample(time: time, yaw: continuousYaw, pitch: pitch))
+        if history.count > 3 { history.removeFirst() }
+        guard history.count >= 3 else {
+            prediction = nil
+            return
+        }
+
+        let a = history[0], b = history[1], c = history[2]
+        let dtA = b.time - a.time
+        let dtB = c.time - b.time
+        guard dtA >= 0.004, dtB >= 0.004, dtA <= 0.06, dtB <= 0.06 else {
+            prediction = nil
+            return
+        }
+
+        // Quadratic interpolation's derivative at the newest sample,
+        // rather than an average rate lagging one or two samples behind.
+        // The finite differences are bounded so a noisy sample cannot
+        // throw the reticle across the screen.
+        func newestRate(_ v0: Double, _ v1: Double, _ v2: Double) -> (Double, Double) {
+            let oldRate = (v1 - v0) / dtA
+            let newRate = (v2 - v1) / dtB
+            let instant = newRate + (newRate - oldRate) * dtB / (dtA + dtB)
+            return (max(-7, min(7, instant)), abs(newRate - oldRate))
+        }
+
+        let (yawRate, yawChange) = newestRate(a.yaw, b.yaw, c.yaw)
+        let (pitchRate, pitchChange) = newestRate(a.pitch, b.pitch, c.pitch)
+        let jitter = max(yawChange, pitchChange)
+        let quality = max(0.3, min(1, 1 - jitter / 20))
+        prediction = AngularPrediction(
+            yawRate: yawRate,
+            pitchRate: pitchRate,
+            quality: quality,
+            newestTime: time
+        )
+    }
+
+    func predictedAngles(yaw: Double, pitch: Double,
+                         now: CFTimeInterval, extraMs: Double) -> (Double, Double, Double) {
+        guard let estimate = prediction, extraMs > 0 else { return (yaw, pitch, 0) }
+        let age = now - estimate.newestTime
+        guard age >= 0, age <= 0.06 else { return (yaw, pitch, 0) }
+
+        // Do not lead when the phone is essentially motionless.
+        if max(abs(estimate.yawRate), abs(estimate.pitchRate)) < 0.10 {
+            return (yaw, pitch, 0)
+        }
+
+        // Bound the horizon to 40ms, and reduce it on abrupt changes /
+        // unreliable velocity measurements. Avoid the ~80ms AirPlay estimate:
+        // that latency has not been measured on the actual receiver.
+        let horizon = min(0.040, (extraMs + min(age, 0.015) * 1000) / 1000)
+                      * estimate.quality
+        return (
+            yaw + estimate.yawRate * horizon,
+            pitch + estimate.pitchRate * horizon,
+            horizon * 1000
+        )
+    }
+}
+
 struct FivePointSight {
     let center: SIMD2<Double>
     let right: SIMD2<Double>
@@ -111,6 +239,7 @@ struct FivePointSight {
     @Published var gameLoopFPS = 0
     @Published var gameLoopTargetFPS = 120
     @Published var diagnosticMode: AimDiagnosticMode = .normal
+    @Published var responseProfile: AimResponseProfile = .sharp
     @Published var diagnosticControlRevision = 0
     @Published var measuredMotionHz = 0
     @Published var measuredARHz = 0
@@ -136,6 +265,7 @@ struct FivePointSight {
     private var centerPitch: Double?
     private var yawOffset = 0.0
     private var pitchOffset = 0.0
+    private var responseEstimator = AngularRatePredictor()
     private var arReferencePosition: simd_float3?
     private var arReferenceRight: simd_float3?
     private var physicalOffset = CGPoint.zero
@@ -157,6 +287,14 @@ struct FivePointSight {
         round = 1
         trackingLossCount = 0
         restartRound()
+    }
+
+    func setResponseProfile(_ profile: AimResponseProfile) {
+        guard responseProfile != profile else { return }
+        responseProfile = profile
+        diagnosticControlRevision += 1
+        UISelectionFeedbackGenerator().selectionChanged()
+        updateAim()
     }
 
     func setNativeReticle(_ native: Bool) {
@@ -271,6 +409,11 @@ struct FivePointSight {
                         cos(sample.attitude.yaw - (self.centerYaw ?? 0))
                     )
                     self.pitchOffset = sample.attitude.pitch - (self.centerPitch ?? 0)
+                    self.responseEstimator.ingest(
+                        yaw: self.yawOffset,
+                        pitch: self.pitchOffset,
+                        time: arrival
+                    )
                     if !self.playing {
                         self.yawDegrees = self.yawOffset * (180.0 / .pi)
                     }
@@ -293,6 +436,7 @@ struct FivePointSight {
         }
         yawOffset = 0
         pitchOffset = 0
+        responseEstimator.reset()
         yawDegrees = 0
         lateralCm = 0
         smoothedLateralMeters = nil
@@ -359,15 +503,15 @@ struct FivePointSight {
         calibrationMessage = "Калибровка отменена. Можно начать заново."
     }
 
-    private func rawSightVector() -> SIMD2<Double> {
+    private func rawSightVector(yaw: Double? = nil, pitch: Double? = nil) -> SIMD2<Double> {
         let side = invertHorizontalTranslation ? -1.0 : 1.0
         let horizontalMove = diagnosticMode == .gyroOnly
             ? 0.0 : Double(physicalOffset.x) * horizontalSensitivity * side
         let verticalMove = diagnosticMode == .gyroOnly
             ? 0.0 : Double(physicalOffset.y) * translationSensitivity
         return SIMD2<Double>(
-            -yawOffset * horizontalYawSensitivity + horizontalMove,
-            -pitchOffset * angleSensitivity - verticalMove
+            -(yaw ?? yawOffset) * horizontalYawSensitivity + horizontalMove,
+            -(pitch ?? pitchOffset) * angleSensitivity - verticalMove
         )
     }
 
@@ -610,8 +754,7 @@ struct FivePointSight {
         startPositionTracking()
     }
 
-    private func updateAim() {
-        let reading = rawSightVector()
+    private func projectAim(_ reading: SIMD2<Double>, gain: Double = 1) -> CGPoint {
         let projected: CGPoint
         if let sight = fivePointSight {
             projected = sight.project(reading)
@@ -621,9 +764,28 @@ struct FivePointSight {
         } else {
             projected = CGPoint(x: 0.5 + reading.x, y: 0.5 + reading.y)
         }
-        rawAim = CGPoint(
-            x: min(0.98, max(0.02, projected.x)),
-            y: min(0.94, max(0.06, projected.y))
+        let x = 0.5 + (Double(projected.x) - 0.5) * gain
+        let y = 0.5 + (Double(projected.y) - 0.5) * gain
+        return CGPoint(
+            x: min(0.98, max(0.02, x)),
+            y: min(0.94, max(0.06, y))
+        )
+    }
+
+    private func updateAim() {
+        // Calibration and sampling always use the unmodified physical pose.
+        rawAim = projectAim(rawSightVector())
+    }
+
+    private func responsiveAim(at now: CFTimeInterval) -> CGPoint {
+        guard responseProfile != .baseline else { return rawAim }
+        let lead = responseEstimator.predictedAngles(
+            yaw: yawOffset, pitch: pitchOffset,
+            now: now, extraMs: responseProfile.leadMs
+        )
+        return projectAim(
+            rawSightVector(yaw: lead.0, pitch: lead.1),
+            gain: responseProfile.gain
         )
     }
 
@@ -697,15 +859,18 @@ struct FivePointSight {
                 : 0.88 - (phase - 0.5) * 1.52
             let candidate = CGPoint(x: x, y: 0.5)
             setVisualAim(candidate)
-        } else if smoothingSeconds <= 0 {
-            setVisualAim(rawAim)
         } else {
-            let weight = 1.0 - exp(-Double(delta) / smoothingSeconds)
-            let smoothedAim = CGPoint(
-                x: aim.x + (rawAim.x - aim.x) * CGFloat(weight),
-                y: aim.y + (rawAim.y - aim.y) * CGFloat(weight)
-            )
-            setVisualAim(smoothedAim)
+            let target = responsiveAim(at: wallNow)
+            if smoothingSeconds <= 0 {
+                setVisualAim(target)
+            } else {
+                let weight = 1.0 - exp(-Double(delta) / smoothingSeconds)
+                let smoothedAim = CGPoint(
+                    x: aim.x + (target.x - aim.x) * CGFloat(weight),
+                    y: aim.y + (target.y - aim.y) * CGFloat(weight)
+                )
+                setVisualAim(smoothedAim)
+            }
         }
         tick(delta: delta)
     }
@@ -1260,6 +1425,33 @@ struct Phone: View {
                                     in: RoundedRectangle(cornerRadius: 9))
                 }
                 .buttonStyle(.plain)
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                Text("ОТКЛИК ПРИЦЕЛА")
+                    .font(.system(size: 12, weight: .bold))
+                HStack(spacing: 5) {
+                    ForEach(AimResponseProfile.allCases, id: \.self) { profile in
+                        Button {
+                            game.setResponseProfile(profile)
+                        } label: {
+                            Text(profile.rawValue)
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(game.responseProfile == profile ? Color.black : Color.white)
+                                .frame(maxWidth: .infinity, minHeight: 40)
+                                .background(
+                                    game.responseProfile == profile
+                                        ? Color.cyan
+                                        : Color.white.opacity(0.12),
+                                    in: RoundedRectangle(cornerRadius: 8)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                Text(String(format: "Резкость %.2fx · прогноз %.0f мс",
+                            game.responseProfile.gain, game.responseProfile.leadMs))
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.cyan)
             }
             Text("Выбрано: \(game.diagnosticMode.rawValue) · \(game.gameLoopTargetFPS) FPS  |  Фактически: \(game.gameLoopFPS) FPS  |  Смен: \(game.diagnosticControlRevision)")
             Text(game.useNativeReticle
