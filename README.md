@@ -84,3 +84,16 @@ Changes:
 - Bumped versioned JS/CSS URLs and service worker cache to v6. No WebSocket protocol changes; server remains compatible with `v:1`.
 
 Calibration is approximate and still needs a **real** iPhone retest. The goal is distinguishable weak/normal/strong throws and zero spin when no twist is performed. Extreme swings can still reach the upper limit.
+
+## v0.5: independent three-axis diagnostics
+
+After the third controlled iPhone test, the three visible throws were:
+- #1: power 30%, aim −14%, spin +7%.
+- #2: power 29%, aim +8%, spin +30%.
+- #3: power 35%, aim −27%, spin −3%.
+
+This confirms the reported sign can be negative, but **does not prove accurate wrist tracking** without a view of the physical motion. Keep the current power/aim/spin formulas unchanged until better evidence is available.
+
+To separate side-to-side aiming from the actual wrist twist, v0.5 records the weighted signed orientation rates (alpha, beta, gamma) and raw motion rates (alpha, beta, gamma) over the last 300 milliseconds before a release. The collapsible **Диагностика поворота кисти · 3 оси** panel shows up to six throws. Tap **Скопировать диагностику** and paste the JSON into chat after testing three actions: straight, right twist, left twist. It contains no player name, room code, token, server address, or full-resolution long sensor history.
+
+No changes to WebSocket messages or TV server protocol. Controller build v0.5, offline shell v7, ten unit tests.
