@@ -8,13 +8,16 @@ targets:
     deploymentTarget: "27.0"
     sources:
       - path: AirDuck.swift
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: "Duck AirPlay"
+        NSMotionUsageDescription: "Движение iPhone используется для прицеливания."
+        CADisableMinimumFrameDurationOnPhone: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
     settings:
       base:
-        GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_CADisableMinimumFrameDurationOnPhone: YES
-        INFOPLIST_KEY_CFBundleDisplayName: "Duck AirPlay"
-        INFOPLIST_KEY_NSMotionUsageDescription: "Движение iPhone используется для прицеливания."
-        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
         CODE_SIGNING_ALLOWED: "NO"
