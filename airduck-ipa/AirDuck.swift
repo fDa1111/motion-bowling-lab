@@ -28,6 +28,11 @@ struct Duck: Identifiable {
     @Published var positionXcm = 0
     @Published var positionYcm = 0
     @Published var translationSensitivity = 1.6
+    @Published var horizontalSensitivity = 2.4
+    @Published var invertHorizontalTranslation = false
+    @Published var testHorizontalOnly = false
+    @Published var yawDegrees = 0.0
+    @Published var lateralCm = 0.0
 
     private var generated = 0
     private var displayLink: CADisplayLink?
@@ -42,11 +47,15 @@ struct Duck: Identifiable {
     private var arReferencePosition: simd_float3?
     private var arReferenceRight: simd_float3?
     private var physicalOffset = CGPoint.zero
+    private var smoothedLateralMeters: Double?
+    private var previousARFrameTime: TimeInterval?
     private var rawAim = CGPoint(x: 0.5, y: 0.5)
     private let angleSensitivity = 0.75
 
     func begin() {
         guard calibrated, !playing else { return }
+        testHorizontalOnly = false
+        updateAim()
         score = 0
         round = 1
         restartRound()
@@ -85,6 +94,7 @@ struct Duck: Identifiable {
                         cos(sample.attitude.yaw - (self.centerYaw ?? 0))
                     )
                     self.pitchOffset = sample.attitude.pitch - (self.centerPitch ?? 0)
+                    self.yawDegrees = self.yawOffset * (180.0 / .pi)
                     self.updateAim()
                 }
             }
@@ -104,9 +114,15 @@ struct Duck: Identifiable {
         }
         yawOffset = 0
         pitchOffset = 0
+        yawDegrees = 0
+        lateralCm = 0
+        smoothedLateralMeters = nil
+        previousARFrameTime = nil
         arReferencePosition = nil
         arReferenceRight = nil
         physicalOffset = .zero
+        smoothedLateralMeters = nil
+        previousARFrameTime = nil
         positionXcm = 0
         positionYcm = 0
         if let frame = arSession.currentFrame,
@@ -180,8 +196,11 @@ struct Duck: Identifiable {
             simd_cross(normalizedForward, simd_float3(0, 1, 0))
         )
         physicalOffset = .zero
+        smoothedLateralMeters = 0
+        previousARFrameTime = nil
         positionXcm = 0
         positionYcm = 0
+        lateralCm = 0
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
@@ -196,10 +215,24 @@ struct Duck: Identifiable {
                 transform.columns.3.x, transform.columns.3.y, transform.columns.3.z
             )
             let movement = currentPosition - origin
-            let rightMeters = simd_dot(movement, right)
-            let upMeters = movement.y
-            physicalOffset = CGPoint(x: CGFloat(rightMeters), y: CGFloat(upMeters))
-            positionXcm = Int((rightMeters * 100).rounded())
+            let rightMeters = Double(simd_dot(movement, right))
+            let upMeters = Double(movement.y)
+
+            // Adaptive low-pass filter: suppress tiny AR visual-position noise,
+            // while keeping deliberate sideways movements responsive.
+            let now = frame.timestamp
+            let dt = previousARFrameTime.map { min(max(now - $0, 1.0 / 120.0), 0.1) } ?? (1.0 / 60.0)
+            previousARFrameTime = now
+            let old = smoothedLateralMeters ?? rightMeters
+            let difference = abs(rightMeters - old)
+            let timeConstant = difference > 0.025 ? 0.012 : 0.045
+            let alpha = 1.0 - exp(-dt / timeConstant)
+            let filteredRight = old + (rightMeters - old) * alpha
+            smoothedLateralMeters = filteredRight
+
+            physicalOffset = CGPoint(x: filteredRight, y: upMeters)
+            lateralCm = rightMeters * 100
+            positionXcm = Int((filteredRight * 100).rounded())
             positionYcm = Int((upMeters * 100).rounded())
             if !positionReady {
                 positionReady = true
@@ -244,8 +277,10 @@ struct Duck: Identifiable {
     }
 
     private func updateAim() {
-        let x = 0.5 - yawOffset * angleSensitivity
-            + Double(physicalOffset.x) * translationSensitivity
+        let lateralDirection = invertHorizontalTranslation ? -1.0 : 1.0
+        let yawContribution = testHorizontalOnly ? 0.0 : yawOffset * angleSensitivity
+        let x = 0.5 - yawContribution
+            + Double(physicalOffset.x) * horizontalSensitivity * lateralDirection
         let y = 0.5 - pitchOffset * angleSensitivity
             - Double(physicalOffset.y) * translationSensitivity
         rawAim = CGPoint(
@@ -436,13 +471,32 @@ struct Phone: View {
 
                 VStack(spacing: 8) {
                     HStack {
-                        Text("Чувствительность перемещения")
+                        Text("Боковое перемещение")
+                        Spacer()
+                        Text(String(format: "%.1f", game.horizontalSensitivity))
+                    }
+                    .font(.caption)
+                    Slider(value: $game.horizontalSensitivity, in: 0.5...5.0, step: 0.1)
+                        .tint(.cyan)
+
+                    HStack {
+                        Text("Перемещение вверх / вниз")
                         Spacer()
                         Text(String(format: "%.1f", game.translationSensitivity))
                     }
                     .font(.caption)
                     Slider(value: $game.translationSensitivity, in: 0.6...3.0, step: 0.1)
                         .tint(.cyan)
+
+                    Toggle("Инверсия бокового перемещения", isOn: $game.invertHorizontalTranslation)
+                        .font(.caption)
+                        .tint(.cyan)
+                    Toggle("Тест: только боковое смещение", isOn: $game.testHorizontalOnly)
+                        .font(.caption)
+                        .tint(.cyan)
+                    Text("В тесте повороты не двигают прицел по горизонтали.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
 
                     HStack {
                         Text("Сглаживание прицела")
@@ -463,7 +517,8 @@ struct Phone: View {
                 .foregroundColor(game.positionReady ? .green : .orange)
                 .multilineTextAlignment(.center)
             if game.positionReady && !game.playing {
-                Text("Смещение: вправо \(game.positionXcm) см · вверх \(game.positionYcm) см")
+                Text(String(format: "ARKit: X %.1f см · Y %d см · поворот %.1f°",
+                            game.lateralCm, game.positionYcm, game.yawDegrees))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
