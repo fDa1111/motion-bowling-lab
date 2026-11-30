@@ -81,7 +81,8 @@ struct FivePointSight {
     @Published var calibrationStep: Int? = nil
     @Published var calibrationMessage = "Пяти-точечная калибровка под правую руку"
     @Published var calibrationQuality = ""
-    @Published var smoothingMilliseconds: Double = 24
+    @Published var smoothingMilliseconds: Double = 0
+    @Published var stabilizeLateralMotion = false
     @Published var fired = false
     @Published var trackingStatus = "6DoF готов к запуску"
     @Published var positionReady = false
@@ -158,7 +159,9 @@ struct FivePointSight {
                         cos(sample.attitude.yaw - (self.centerYaw ?? 0))
                     )
                     self.pitchOffset = sample.attitude.pitch - (self.centerPitch ?? 0)
-                    self.yawDegrees = self.yawOffset * (180.0 / .pi)
+                    if !self.playing {
+                        self.yawDegrees = self.yawOffset * (180.0 / .pi)
+                    }
                     self.updateAim()
                 }
             }
@@ -415,17 +418,24 @@ struct FivePointSight {
             let now = frame.timestamp
             let dt = previousARFrameTime.map { min(max(now - $0, 1.0 / 120.0), 0.1) } ?? (1.0 / 60.0)
             previousARFrameTime = now
-            let old = smoothedLateralMeters ?? rightMeters
-            let difference = abs(rightMeters - old)
-            let timeConstant = difference > 0.025 ? 0.012 : 0.045
-            let alpha = 1.0 - exp(-dt / timeConstant)
-            let filteredRight = old + (rightMeters - old) * alpha
+            let filteredRight: Double
+            if stabilizeLateralMotion {
+                let old = smoothedLateralMeters ?? rightMeters
+                let difference = abs(rightMeters - old)
+                let timeConstant = difference > 0.025 ? 0.012 : 0.045
+                let alpha = 1.0 - exp(-dt / timeConstant)
+                filteredRight = old + (rightMeters - old) * alpha
+            } else {
+                // Do not low-pass ARKit position by default.
+                filteredRight = rightMeters
+            }
             smoothedLateralMeters = filteredRight
-
             physicalOffset = CGPoint(x: filteredRight, y: upMeters)
-            lateralCm = rightMeters * 100
-            positionXcm = Int((filteredRight * 100).rounded())
-            positionYcm = Int((upMeters * 100).rounded())
+            if !playing {
+                lateralCm = rightMeters * 100
+                positionXcm = Int((filteredRight * 100).rounded())
+                positionYcm = Int((upMeters * 100).rounded())
+            }
             if !positionReady {
                 positionReady = true
                 trackingStatus = "6DoF активен: повороты + перемещение"
@@ -520,16 +530,19 @@ struct FivePointSight {
             return
         }
         let delta = CGFloat(min(max(now - last, 0), 1.0 / 15.0))
-        // Frame-rate-independent low-pass filter. Zero is immediate;
-        // positive values smooth micro-jitter at the cost of slight latency.
+        // Low-latency mode: no interpolator and no extra frame of intentional lag.
+        // Optional smoothing is still available, but never forced.
         let smoothingSeconds = smoothingMilliseconds / 1000.0
-        let weight = smoothingSeconds <= 0
-            ? 1.0
-            : 1.0 - exp(-Double(delta) / smoothingSeconds)
-        aim = CGPoint(
-            x: aim.x + (rawAim.x - aim.x) * CGFloat(weight),
-            y: aim.y + (rawAim.y - aim.y) * CGFloat(weight)
-        )
+        if smoothingSeconds <= 0 {
+            if aim != rawAim { aim = rawAim }
+        } else {
+            let weight = 1.0 - exp(-Double(delta) / smoothingSeconds)
+            let smoothedAim = CGPoint(
+                x: aim.x + (rawAim.x - aim.x) * CGFloat(weight),
+                y: aim.y + (rawAim.y - aim.y) * CGFloat(weight)
+            )
+            if aim != smoothedAim { aim = smoothedAim }
+        }
         tick(delta: delta)
     }
 
@@ -830,6 +843,33 @@ struct Phone: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(!game.calibrated)
 
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Сглаживание прицела")
+                            .font(.subheadline.bold())
+                        Spacer()
+                        Text(game.smoothingMilliseconds == 0
+                             ? "ВЫКЛ · 0 мс"
+                             : String(format: "%.0f мс", game.smoothingMilliseconds))
+                            .font(.subheadline.monospacedDigit().bold())
+                            .foregroundStyle(game.smoothingMilliseconds == 0 ? .green : .yellow)
+                    }
+                    Slider(value: $game.smoothingMilliseconds, in: 0...75, step: 5)
+                        .tint(.cyan)
+                    Text("0 мс = без программной фильтрации прицела. Меняется даже после калибровки по пяти точкам.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Toggle("Дополнительная стабилизация ARKit по горизонтали",
+                           isOn: $game.stabilizeLateralMotion)
+                        .font(.caption)
+                        .tint(.cyan)
+                    Text("По умолчанию выключена. Включай только если горизонтальное положение заметно дрожит.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(11)
+                .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+
                 DisclosureGroup(isExpanded: $showFineTuning) {
                     VStack(spacing: 14) {
                         HStack {
@@ -868,15 +908,6 @@ struct Phone: View {
                         Text("Тест отключает реакцию на поворот влево-вправо; он работает только до запуска игры.")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
-
-                        HStack {
-                            Text("Сглаживание")
-                            Spacer()
-                            Text(String(format: "%.0f мс", game.smoothingMilliseconds))
-                        }
-                        .font(.caption)
-                        Slider(value: $game.smoothingMilliseconds, in: 0...75, step: 5)
-                            .tint(.cyan)
 
                         if game.positionReady {
                             Text(String(format: "ARKit: X %.1f см · Y %d см · поворот %.1f°",
