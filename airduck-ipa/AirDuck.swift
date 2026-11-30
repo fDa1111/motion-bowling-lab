@@ -1,6 +1,9 @@
 import SwiftUI
 import CoreMotion
 import UIKit
+import ARKit
+import AVFoundation
+import simd
 
 struct Duck: Identifiable {
     let id = UUID()
@@ -9,7 +12,7 @@ struct Duck: Identifiable {
     var vx: CGFloat
 }
 
-@MainActor final class Game: NSObject, ObservableObject {
+@MainActor final class Game: NSObject, ObservableObject, ARSessionDelegate {
     @Published var ducks: [Duck] = []
     @Published var aim = CGPoint(x: 0.5, y: 0.5)
     @Published var score = 0
@@ -18,56 +21,245 @@ struct Duck: Identifiable {
     @Published var ammo = 3
     @Published var playing = false
     @Published var fired = false
+    @Published var trackingStatus = "6DoF готов к запуску"
+    @Published var positionReady = false
+    @Published var positionXcm = 0
+    @Published var positionYcm = 0
+    @Published var translationSensitivity = 1.6
+
     private var generated = 0
     private var displayLink: CADisplayLink?
     private var lastFrameTime: CFTimeInterval?
     private let motion = CMMotionManager()
+    private let arSession = ARSession()
+    private var sessionStarted = false
     private var centerYaw: Double?
     private var centerPitch: Double?
-    var sensitivity = 0.75
+    private var yawOffset = 0.0
+    private var pitchOffset = 0.0
+    private var arReferencePosition: simd_float3?
+    private var arReferenceRight: simd_float3?
+    private var physicalOffset = CGPoint.zero
+    private let angleSensitivity = 0.75
 
     func begin() {
-        score = 0; round = 1; restartRound()
-        guard displayLink == nil else { return }
-        let link = CADisplayLink(target: self, selector: #selector(onDisplayFrame(_:)))
-        let maximumFPS = min(120, max(60, UIScreen.main.maximumFramesPerSecond))
-        link.preferredFrameRateRange = CAFrameRateRange(
-            minimum: Float(min(60, maximumFPS)),
-            maximum: Float(maximumFPS),
-            preferred: Float(maximumFPS)
-        )
-        link.add(to: .main, forMode: .common)
-        displayLink = link
-        if motion.isDeviceMotionAvailable {
-            motion.deviceMotionUpdateInterval = 1.0 / 120.0
-            motion.startDeviceMotionUpdates(to: .main) { [weak self] m, _ in
-                guard let self, let m else { return }
-                if self.centerYaw == nil { self.centerYaw = m.attitude.yaw; self.centerPitch = m.attitude.pitch }
-                let dx = atan2(sin(m.attitude.yaw - (self.centerYaw ?? 0)), cos(m.attitude.yaw - (self.centerYaw ?? 0)))
-                let dy = m.attitude.pitch - (self.centerPitch ?? 0)
-                self.aim = CGPoint(x: min(0.98,max(0.02,0.5 - dx * self.sensitivity)), y: min(0.94,max(0.06,0.5 - dy * self.sensitivity)))
+        score = 0
+        round = 1
+        restartRound()
+        if displayLink == nil {
+            let link = CADisplayLink(target: self, selector: #selector(onDisplayFrame(_:)))
+            let maximumFPS = min(120, max(60, UIScreen.main.maximumFramesPerSecond))
+            link.preferredFrameRateRange = CAFrameRateRange(
+                minimum: Float(min(60, maximumFPS)),
+                maximum: Float(maximumFPS),
+                preferred: Float(maximumFPS)
+            )
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+
+            if motion.isDeviceMotionAvailable {
+                motion.deviceMotionUpdateInterval = 1.0 / 120.0
+                motion.startDeviceMotionUpdates(to: .main) { [weak self] sample, _ in
+                    guard let self, let sample else { return }
+                    if self.centerYaw == nil {
+                        self.centerYaw = sample.attitude.yaw
+                        self.centerPitch = sample.attitude.pitch
+                    }
+                    self.yawOffset = atan2(
+                        sin(sample.attitude.yaw - (self.centerYaw ?? 0)),
+                        cos(sample.attitude.yaw - (self.centerYaw ?? 0))
+                    )
+                    self.pitchOffset = sample.attitude.pitch - (self.centerPitch ?? 0)
+                    self.updateAim()
+                }
             }
         }
+        if !sessionStarted {
+            startPositionTracking()
+        }
     }
+
+    // Both the gyroscope reference and the 3D position reference are reset
+    // together, so the TV crosshair returns to the screen center.
     func recenter() {
-        guard let m = motion.deviceMotion else { return }
-        centerYaw = m.attitude.yaw; centerPitch = m.attitude.pitch
-        aim = CGPoint(x: 0.5, y: 0.5)
+        if let sample = motion.deviceMotion {
+            centerYaw = sample.attitude.yaw
+            centerPitch = sample.attitude.pitch
+        }
+        yawOffset = 0
+        pitchOffset = 0
+        arReferencePosition = nil
+        arReferenceRight = nil
+        physicalOffset = .zero
+        positionXcm = 0
+        positionYcm = 0
+        if let frame = arSession.currentFrame,
+           case .normal = frame.camera.trackingState {
+            setPositionReference(frame.camera.transform)
+        }
+        updateAim()
     }
+
+    private func startPositionTracking() {
+        guard ARWorldTrackingConfiguration.isSupported else {
+            trackingStatus = "ARKit недоступен, работает гироскоп"
+            return
+        }
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            runARSession()
+        case .notDetermined:
+            trackingStatus = "Разреши камеру для перемещения прицела"
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if granted {
+                        self.runARSession()
+                    } else {
+                        self.trackingStatus = "Доступ к камере выключен. Только гироскоп"
+                        self.positionReady = false
+                    }
+                }
+            }
+        default:
+            trackingStatus = "Разреши камеру в настройках iOS. Только гироскоп"
+            positionReady = false
+        }
+    }
+
+    private func runARSession() {
+        let configuration = ARWorldTrackingConfiguration()
+        configuration.worldAlignment = .gravity
+        configuration.planeDetection = []
+        arSession.delegate = self
+        arSession.delegateQueue = .main
+        trackingStatus = "ARKit: ищу ориентиры комнаты..."
+        positionReady = false
+        arReferencePosition = nil
+        arReferenceRight = nil
+        sessionStarted = true
+        arSession.run(configuration, options: [.resetTracking, .removeExistingAnchors])
+    }
+
+    // ARKit's gravity-aligned world Y is real vertical height.
+    // The horizontal right vector is frozen at calibration and calculated
+    // from the rear camera's forward direction, not camera local X:
+    // ARCamera's local axes are landscape-based, even in portrait.
+    private func setPositionReference(_ transform: simd_float4x4) {
+        arReferencePosition = simd_float3(
+            transform.columns.3.x, transform.columns.3.y, transform.columns.3.z
+        )
+        let cameraBackward = simd_float3(
+            transform.columns.2.x, transform.columns.2.y, transform.columns.2.z
+        )
+        let horizontalForward = simd_float3(-cameraBackward.x, 0, -cameraBackward.z)
+        let normalizedForward: simd_float3 = simd_length(horizontalForward) > 0.05
+            ? simd_normalize(horizontalForward)
+            : simd_float3(0, 0, -1)
+        arReferenceRight = simd_normalize(
+            simd_cross(normalizedForward, simd_float3(0, 1, 0))
+        )
+        physicalOffset = .zero
+        positionXcm = 0
+        positionYcm = 0
+    }
+
+    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        switch frame.camera.trackingState {
+        case .normal:
+            if arReferencePosition == nil {
+                setPositionReference(frame.camera.transform)
+            }
+            guard let origin = arReferencePosition, let right = arReferenceRight else { return }
+            let transform = frame.camera.transform
+            let currentPosition = simd_float3(
+                transform.columns.3.x, transform.columns.3.y, transform.columns.3.z
+            )
+            let movement = currentPosition - origin
+            let rightMeters = simd_dot(movement, right)
+            let upMeters = movement.y
+            physicalOffset = CGPoint(x: CGFloat(rightMeters), y: CGFloat(upMeters))
+            positionXcm = Int((rightMeters * 100).rounded())
+            positionYcm = Int((upMeters * 100).rounded())
+            if !positionReady {
+                positionReady = true
+                trackingStatus = "6DoF активен: повороты + перемещение"
+            }
+            updateAim()
+
+        case .limited(let reason):
+            positionReady = false
+            switch reason {
+            case .initializing:
+                trackingStatus = "ARKit: калибровка окружения..."
+            case .insufficientFeatures:
+                trackingStatus = "ARKit: мало деталей в кадре, добавь свет"
+            case .excessiveMotion:
+                trackingStatus = "ARKit: движение слишком быстрое"
+            case .relocalizing:
+                trackingStatus = "ARKit: восстанавливаю положение..."
+            @unknown default:
+                trackingStatus = "ARKit: временно нет точного положения"
+            }
+        case .notAvailable:
+            positionReady = false
+            trackingStatus = "ARKit: положение недоступно, гироскоп работает"
+        }
+    }
+
+    func session(_ session: ARSession, didFailWithError error: Error) {
+        positionReady = false
+        trackingStatus = "ARKit недоступен, гироскоп работает"
+        sessionStarted = false
+    }
+
+    func sessionWasInterrupted(_ session: ARSession) {
+        positionReady = false
+        trackingStatus = "ARKit приостановлен"
+    }
+
+    func sessionInterruptionEnded(_ session: ARSession) {
+        sessionStarted = false
+        startPositionTracking()
+    }
+
+    private func updateAim() {
+        let x = 0.5 - yawOffset * angleSensitivity
+            + Double(physicalOffset.x) * translationSensitivity
+        let y = 0.5 - pitchOffset * angleSensitivity
+            - Double(physicalOffset.y) * translationSensitivity
+        aim = CGPoint(
+            x: min(0.98, max(0.02, x)),
+            y: min(0.94, max(0.06, y))
+        )
+    }
+
     private func restartRound() {
-        playing = true; hits = 0; generated = 0; ammo = 3; ducks = []
+        playing = true
+        hits = 0
+        generated = 0
+        ammo = 3
+        ducks = []
     }
+
     func fire() {
         guard playing && ammo > 0 else { return }
         ammo -= 1
         fired = true
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        if let i = ducks.firstIndex(where: { abs($0.x - aim.x) < 0.08 && abs($0.y - aim.y) < 0.10 }) {
-            ducks.remove(at: i); score += 100 * round; hits += 1
+        if let i = ducks.firstIndex(where: {
+            abs($0.x - aim.x) < 0.08 && abs($0.y - aim.y) < 0.10
+        }) {
+            ducks.remove(at: i)
+            score += 100 * round
+            hits += 1
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) { [weak self] in self?.fired = false }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) { [weak self] in
+            self?.fired = false
+        }
     }
+
     @objc private func onDisplayFrame(_ displayLink: CADisplayLink) {
         let now = displayLink.targetTimestamp
         defer { lastFrameTime = now }
@@ -75,23 +267,36 @@ struct Duck: Identifiable {
         let delta = CGFloat(min(max(now - last, 0), 1.0 / 15.0))
         tick(delta: delta)
     }
+
     private func tick(delta: CGFloat) {
         guard playing else { return }
-        for i in ducks.indices { ducks[i].x += ducks[i].vx * delta }
+        for i in ducks.indices {
+            ducks[i].x += ducks[i].vx * delta
+        }
         ducks.removeAll { $0.x < -0.13 || $0.x > 1.13 }
         if ducks.isEmpty {
             if generated >= 10 {
-                if hits >= 6 { round += 1; restartRound() } else { playing = false }
+                if hits >= 6 {
+                    round += 1
+                    restartRound()
+                } else {
+                    playing = false
+                }
             } else {
                 let right = Bool.random()
-                ducks = [Duck(x: right ? -0.1 : 1.1, y: CGFloat.random(in: 0.2...0.65), vx: right ? 0.2 + CGFloat(round) * 0.02 : -0.2 - CGFloat(round) * 0.02)]
+                ducks = [Duck(
+                    x: right ? -0.1 : 1.1,
+                    y: CGFloat.random(in: 0.2...0.65),
+                    vx: right
+                        ? 0.2 + CGFloat(round) * 0.02
+                        : -0.2 - CGFloat(round) * 0.02
+                )]
                 generated += 1
                 ammo = 3
             }
         }
     }
 }
-
 struct DuckArt: View {
     let right: Bool
     var body: some View {
@@ -142,24 +347,67 @@ struct TVGame: View {
 struct Phone: View {
     @StateObject private var game = Game()
     var body: some View {
-        VStack(spacing: 20) {
-            Text("DUCK AIRPLAY").font(.system(size: 29, weight: .black))
-            Text("Подключи AirPlay и используй iPhone как пистолет").multilineTextAlignment(.center)
-            TVGame(game: game).frame(height: 185).clipShape(RoundedRectangle(cornerRadius: 16))
-            HStack { Text("Раунд: \(game.round)"); Spacer(); Text("Очки: \(game.score)"); Spacer(); Text("Патроны: \(game.ammo)") }.font(.headline)
-            Button("НАЧАТЬ ИГРУ") { game.begin() }.font(.headline).buttonStyle(.borderedProminent)
+        VStack(spacing: 10) {
+            Text("DUCK AIRPLAY").font(.system(size: 27, weight: .black))
+            Text("Игра на ТВ · iPhone как пистолет")
+                .font(.subheadline)
+            TVGame(game: game)
+                .frame(height: 140)
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+            HStack {
+                Text("Раунд: \(game.round)")
+                Spacer()
+                Text("Очки: \(game.score)")
+                Spacer()
+                Text("Патроны: \(game.ammo)")
+            }
+            .font(.subheadline.bold())
+            Button("НАЧАТЬ ИГРУ") { game.begin() }
+                .font(.headline)
+                .buttonStyle(.borderedProminent)
             Button { game.fire() } label: {
-                Text("ОГОНЬ").font(.system(size: 29, weight: .black)).frame(width: 165, height: 165).background(.red, in: Circle()).foregroundColor(.white)
-            }.disabled(!game.playing)
-            Button("ЦЕНТРОВАТЬ ПРИЦЕЛ") { game.recenter() }.buttonStyle(.bordered)
-            Text("Наведи верх iPhone на центр ТВ, нажми калибровку и стреляй.").font(.footnote).multilineTextAlignment(.center)
+                Text("ОГОНЬ")
+                    .font(.system(size: 27, weight: .black))
+                    .frame(width: 145, height: 145)
+                    .background(.red, in: Circle())
+                    .foregroundColor(.white)
+            }
+            .disabled(!game.playing)
+            Button("ЦЕНТРОВАТЬ ПРИЦЕЛ") { game.recenter() }
+                .buttonStyle(.bordered)
+            Text(game.trackingStatus)
+                .font(.footnote.bold())
+                .foregroundColor(game.positionReady ? .green : .orange)
+                .multilineTextAlignment(.center)
+            if game.positionReady {
+                Text("Смещение: вправо \(game.positionXcm) см · вверх \(game.positionYcm) см")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            HStack {
+                Text("Чувствительность перемещения")
+                    .font(.caption)
+                Spacer()
+                Text(String(format: "%.1f", game.translationSensitivity))
+                    .font(.caption.monospacedDigit())
+            }
+            Slider(value: $game.translationSensitivity, in: 0.6...3.0, step: 0.1)
+                .tint(.cyan)
+            Text("Разреши камеру. Наведи телефон на центр ТВ и нажми калибровку. Можно двигать его вверх, вниз, влево и вправо без наклона.")
+                .font(.caption)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
         }
-        .padding(20).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color(red: 0.07, green: 0.09, blue: 0.12))
-        .foregroundColor(.white).preferredColorScheme(.dark)
-        .sceneAccessory { ExternalNonInteractiveAccessory { TVGame(game: game) } }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(red: 0.07, green: 0.09, blue: 0.12))
+        .foregroundColor(.white)
+        .preferredColorScheme(.dark)
+        .sceneAccessory {
+            ExternalNonInteractiveAccessory { TVGame(game: game) }
+        }
     }
 }
-
 @main struct AirDuckApp: App {
     var body: some Scene { WindowGroup { Phone() } }
 }
