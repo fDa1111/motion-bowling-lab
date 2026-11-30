@@ -18,6 +18,13 @@ struct SightSample {
     let raw: SIMD2<Double>
 }
 
+// Diagnostic modes deliberately preserve the existing aiming implementation.
+enum AimDiagnosticMode: String, CaseIterable {
+    case normal = "Обычный"
+    case gyroOnly = "Гироскоп"
+    case autoSweep = "Автотест"
+}
+
 // Calibrates the player's subjective physical sight line to TV coordinates.
 // The four outer points determine scale, skew and rotation; the center
 // anchors the transform. No hardcoded room distance or television size.
@@ -97,12 +104,24 @@ struct FivePointSight {
     @Published var lateralCm = 0.0
     @Published var trackingLossCount = 0
     @Published var gameLoopFPS = 0
+    @Published var gameLoopTargetFPS = 120
+    @Published var diagnosticMode: AimDiagnosticMode = .normal
+    @Published var measuredMotionHz = 0
+    @Published var measuredARHz = 0
+    @Published var motionAgeMS = 0
 
     private var generated = 0
     private var displayLink: CADisplayLink?
     private var lastFrameTime: CFTimeInterval?
     private var fpsSampleStart: CFTimeInterval?
     private var fpsFrames = 0
+    private var motionWindowStart: CFTimeInterval?
+    private var motionWindowCount = 0
+    private var arWindowStart: CFTimeInterval?
+    private var arWindowCount = 0
+    private var latestMotionAt: CFTimeInterval?
+    private var lastMotionAgeUpdate: CFTimeInterval = 0
+    private var sweepStartTime: CFTimeInterval?
     private let motion = CMMotionManager()
     private let arSession = ARSession()
     private var sessionStarted = false
@@ -125,11 +144,34 @@ struct FivePointSight {
     func begin() {
         guard calibrated, !playing, calibrationStep == nil else { return }
         testHorizontalOnly = false
+        if diagnosticMode == .autoSweep { diagnosticMode = .normal }
         updateAim()
         score = 0
         round = 1
         trackingLossCount = 0
         restartRound()
+    }
+
+    // Diagnostic controls are available only before starting a round.
+    func setAimDiagnosticMode(_ mode: AimDiagnosticMode) {
+        guard !playing else { return }
+        diagnosticMode = mode
+        if mode == .gyroOnly { testHorizontalOnly = false }
+        sweepStartTime = CACurrentMediaTime()
+        updateAim()
+        aim = rawAim
+    }
+
+    func setGameLoopTargetFPS(_ fps: Int) {
+        guard !playing else { return }
+        gameLoopTargetFPS = (fps == 60) ? 60 : 120
+        let capped = min(gameLoopTargetFPS, max(1, UIScreen.main.maximumFramesPerSecond))
+        displayLink?.preferredFrameRateRange = CAFrameRateRange(
+            minimum: Float(capped), maximum: Float(capped), preferred: Float(capped)
+        )
+        lastFrameTime = nil
+        fpsSampleStart = nil
+        fpsFrames = 0
     }
 
     var canCalibrate: Bool {
@@ -143,9 +185,9 @@ struct FivePointSight {
     func prepareTracking() {
         if displayLink == nil {
             let link = CADisplayLink(target: self, selector: #selector(onDisplayFrame(_:)))
-            let maximumFPS = min(120, max(60, UIScreen.main.maximumFramesPerSecond))
+            let maximumFPS = min(gameLoopTargetFPS, max(1, UIScreen.main.maximumFramesPerSecond))
             link.preferredFrameRateRange = CAFrameRateRange(
-                minimum: Float(min(60, maximumFPS)),
+                minimum: Float(maximumFPS),
                 maximum: Float(maximumFPS),
                 preferred: Float(maximumFPS)
             )
@@ -156,6 +198,19 @@ struct FivePointSight {
                 motion.deviceMotionUpdateInterval = 1.0 / 120.0
                 motion.startDeviceMotionUpdates(to: .main) { [weak self] sample, _ in
                     guard let self, let sample else { return }
+                    let arrival = CACurrentMediaTime()
+                    self.latestMotionAt = arrival
+                    if let start = self.motionWindowStart {
+                        self.motionWindowCount += 1
+                        let elapsed = arrival - start
+                        if elapsed >= 0.9 {
+                            self.measuredMotionHz = Int((Double(self.motionWindowCount) / elapsed).rounded())
+                            self.motionWindowStart = arrival
+                            self.motionWindowCount = 0
+                        }
+                    } else {
+                        self.motionWindowStart = arrival
+                    }
                     if self.centerYaw == nil {
                         self.centerYaw = sample.attitude.yaw
                         self.centerPitch = sample.attitude.pitch
@@ -255,11 +310,13 @@ struct FivePointSight {
 
     private func rawSightVector() -> SIMD2<Double> {
         let side = invertHorizontalTranslation ? -1.0 : 1.0
+        let horizontalMove = diagnosticMode == .gyroOnly
+            ? 0.0 : Double(physicalOffset.x) * horizontalSensitivity * side
+        let verticalMove = diagnosticMode == .gyroOnly
+            ? 0.0 : Double(physicalOffset.y) * translationSensitivity
         return SIMD2<Double>(
-            -yawOffset * horizontalYawSensitivity
-                + Double(physicalOffset.x) * horizontalSensitivity * side,
-            -pitchOffset * angleSensitivity
-                - Double(physicalOffset.y) * translationSensitivity
+            -yawOffset * horizontalYawSensitivity + horizontalMove,
+            -pitchOffset * angleSensitivity - verticalMove
         )
     }
 
@@ -406,6 +463,18 @@ struct FivePointSight {
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        let arrival = CACurrentMediaTime()
+        if let start = arWindowStart {
+            arWindowCount += 1
+            let elapsed = arrival - start
+            if elapsed >= 0.9 {
+                measuredARHz = Int((Double(arWindowCount) / elapsed).rounded())
+                arWindowStart = arrival
+                arWindowCount = 0
+            }
+        } else {
+            arWindowStart = arrival
+        }
         switch frame.camera.trackingState {
         case .normal:
             trackingWasNormal = true
@@ -536,6 +605,13 @@ struct FivePointSight {
     @objc private func onDisplayFrame(_ displayLink: CADisplayLink) {
         accumulateSightReading(at: CACurrentMediaTime())
         let now = displayLink.targetTimestamp
+        let wallNow = CACurrentMediaTime()
+        if wallNow - lastMotionAgeUpdate >= 0.25 {
+            if let latestMotionAt {
+                motionAgeMS = Int((max(0, wallNow - latestMotionAt) * 1000).rounded())
+            }
+            lastMotionAgeUpdate = wallNow
+        }
         if let start = fpsSampleStart {
             fpsFrames += 1
             let period = now - start
@@ -557,7 +633,18 @@ struct FivePointSight {
         // Low-latency mode: no interpolator and no extra frame of intentional lag.
         // Optional smoothing is still available, but never forced.
         let smoothingSeconds = smoothingMilliseconds / 1000.0
-        if smoothingSeconds <= 0 {
+        if diagnosticMode == .autoSweep {
+            let start = sweepStartTime ?? now
+            if sweepStartTime == nil { sweepStartTime = now }
+            // Constant-speed horizontal triangle wave; independent of motion/ARKit.
+            let cycles = max(0, now - start) / 2.4
+            let phase = cycles - floor(cycles)
+            let x = phase < 0.5
+                ? 0.12 + phase * 1.52
+                : 0.88 - (phase - 0.5) * 1.52
+            let candidate = CGPoint(x: x, y: 0.5)
+            if aim != candidate { aim = candidate }
+        } else if smoothingSeconds <= 0 {
             if aim != rawAim { aim = rawAim }
         } else {
             let weight = 1.0 - exp(-Double(delta) / smoothingSeconds)
@@ -633,16 +720,38 @@ final class SceneFrameRateSensor: UIView {
         displayLink = nil
         firstFrameTime = nil
         count = 0
-        guard let scene = window?.windowScene else { return }
-        attachedScene = scene
+        attachedScene = nil
+        attachIfPossible()
+        // UIWindow and UIWindowScene may not become associated in the same pass.
+        DispatchQueue.main.async { [weak self] in self?.attachIfPossible() }
+    }
 
-        // iOS provides a scene-specific display link. A normal CADisplayLink
-        // would only measure the iPhone, even if this view is on another screen.
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if displayLink == nil { attachIfPossible() }
+    }
+
+    private func attachIfPossible() {
+        guard let scene = window?.windowScene else { return }
+        if attachedScene === scene && displayLink != nil { return }
+        displayLink?.invalidate()
+        displayLink = nil
+        attachedScene = scene
+        let screen = scene.screen
+        let status = DisplayRateSample(
+            fps: 0,
+            screenMaximum: screen.maximumFramesPerSecond,
+            isExternal: screen !== UIScreen.main
+        )
+        DispatchQueue.main.async { [weak self] in self?.onReading?(status) }
+
+        // This counts display-link callbacks for the UIWindowScene.
+        // It does NOT measure unique decoded AirPlay frames on the receiver.
         guard let link = scene.displayLink(target: self,
                                            selector: #selector(onVSync(_:))) else {
             return
         }
-        let requested = Float(min(120, max(30, scene.screen.maximumFramesPerSecond)))
+        let requested = Float(min(120, max(1, screen.maximumFramesPerSecond)))
         link.preferredFrameRateRange = CAFrameRateRange(
             minimum: Float(min(30, Int(requested))),
             maximum: requested,
@@ -697,7 +806,13 @@ struct SceneFrameRateProbe: UIViewRepresentable {
 
 struct TVGame: View {
     @ObservedObject var game: Game
+    let isExternalSurface: Bool
     @State private var displayRate = DisplayRateSample()
+
+    init(game: Game, isExternalSurface: Bool = false) {
+        self.game = game
+        self.isExternalSurface = isExternalSurface
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -809,17 +924,22 @@ struct TVGame: View {
             }
             .overlay(alignment: .topTrailing) {
                 VStack(alignment: .trailing, spacing: 2) {
-                    Text("ЦИКЛ: \(game.gameLoopFPS) FPS")
+                    Text("ЦИКЛ: \(game.gameLoopFPS) FPS · ЦЕЛЬ \(game.gameLoopTargetFPS)")
                     Text(displayRate.fps > 0
-                         ? "ЭКРАН: \(displayRate.fps) FPS"
-                         : "ЭКРАН: измерение...")
+                         ? "VSYNC СЦЕНЫ: \(displayRate.fps) FPS"
+                         : "VSYNC СЦЕНЫ: нет данных")
                     Text(displayRate.screenMaximum > 0
-                         ? "ЛИМИТ: \(displayRate.screenMaximum) Гц"
-                         : "ЛИМИТ: нет данных")
-                    Text(displayRate.isExternal
-                         ? "ВНЕШНЯЯ СЦЕНА"
-                         : "СЦЕНА iPHONE")
+                         ? "ЛИМИТ СЦЕНЫ: \(displayRate.screenMaximum) Гц"
+                         : "ЛИМИТ СЦЕНЫ: нет данных")
+                    Text("MOTION: \(game.measuredMotionHz) Гц · \(game.motionAgeMS) мс")
+                    Text("AR: \(game.measuredARHz) Гц")
+                    Text("ПРИЦЕЛ: \(game.diagnosticMode.rawValue)")
+                    Text(isExternalSurface ? "ПОВЕРХНОСТЬ: AIRPLAY" : "ПОВЕРХНОСТЬ: iPHONE")
                         .foregroundStyle(.yellow)
+                    if isExternalSurface {
+                        Text("ПОТОК AIRPLAY: не измеряется")
+                            .foregroundStyle(.yellow)
+                    }
                 }
                 .font(.system(size: 11, weight: .bold, design: .monospaced))
                 .foregroundStyle(.white)
@@ -987,6 +1107,37 @@ struct Phone: View {
                 .disabled(!game.calibrated)
 
                 VStack(alignment: .leading, spacing: 8) {
+                    Text("ЛАБОРАТОРИЯ ПЛАВНОСТИ")
+                        .font(.subheadline.bold())
+                    Picker("Режим прицела", selection: Binding(
+                        get: { game.diagnosticMode },
+                        set: { game.setAimDiagnosticMode($0) }
+                    )) {
+                        ForEach(AimDiagnosticMode.allCases, id: \.self) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Picker("Частота игрового цикла", selection: Binding(
+                        get: { game.gameLoopTargetFPS },
+                        set: { game.setGameLoopTargetFPS($0) }
+                    )) {
+                        Text("60 FPS").tag(60)
+                        Text("120 FPS").tag(120)
+                    }
+                    .pickerStyle(.segmented)
+                    Text("Core Motion: \(game.measuredMotionHz) Гц · возраст \(game.motionAgeMS) мс")
+                        .font(.caption.monospacedDigit())
+                    Text("ARKit: \(game.measuredARHz) Гц")
+                        .font(.caption.monospacedDigit())
+                    Text("Автотест двигает прицел без датчиков. Гироскоп исключает смещение ARKit, поэтому точность старой калибровки может измениться.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(11)
+                .background(Color.cyan.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+
+                VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text("Сглаживание прицела")
                             .font(.subheadline.bold())
@@ -1136,7 +1287,7 @@ struct Phone: View {
             if !playing { triggerHeld = false }
         }
         .sceneAccessory {
-            ExternalNonInteractiveAccessory { TVGame(game: game) }
+            ExternalNonInteractiveAccessory { TVGame(game: game, isExternalSurface: true) }
         }
     }
 }
