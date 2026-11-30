@@ -13,6 +13,7 @@ targets:
       properties:
         CFBundleDisplayName: "Duck AirPlay"
         NSMotionUsageDescription: "Движение iPhone используется для прицеливания."
+        NSCameraUsageDescription: "Камера нужна для определения физического перемещения iPhone в пространстве и управления прицелом."
         CADisableMinimumFrameDurationOnPhone: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
