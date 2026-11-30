@@ -1,4 +1,4 @@
-import { estimateThrow, magnitude, normalizedAim, clamp, round } from './motion-core.mjs';
+import { estimateThrow, magnitude, normalizedAim, angleDifference, clamp, round } from './motion-core.mjs';
 
 const $ = id => document.getElementById(id);
 const el = {
@@ -18,6 +18,7 @@ const state = {
   mode: 'offline', ws: null, joined: false, playerId: null, playerNumber: null,
   yourTurn: true, room: '', name: '', seq: 0, throws: 0, permission: 'unknown',
   orientation: { alpha: null, beta: null, gamma: null }, centerGamma: 0,
+  lastOrientationAt: 0, orientationAngularRate: 0,
   acceleration: { x: 0, y: 0, z: 0 }, rotation: { alpha: 0, beta: 0, gamma: 0 },
   sensorEvents: 0, sensorClock: performance.now(), sensorHz: 0, hasSensorData: false,
   holding: false, activePointer: null, samples: [], lastMotionSent: 0, lastRender: 0
@@ -218,10 +219,26 @@ function sensorVector(v) {
   return Object.fromEntries(['x', 'y', 'z'].map(k => [k, typeof v[k] === 'number' && Number.isFinite(v[k]) ? v[k] : 0]));
 }
 window.addEventListener('deviceorientation', event => {
+  const now = performance.now();
+  const previous = state.orientation.gamma;
+  const previousAt = state.lastOrientationAt;
   for (const axis of ['alpha', 'beta', 'gamma']) {
     if (typeof event[axis] === 'number' && Number.isFinite(event[axis])) state.orientation[axis] = event[axis];
   }
-  if (Number.isFinite(state.orientation.gamma)) { state.hasSensorData = true; clearTimeout(noteTimer); }
+  const current = state.orientation.gamma;
+  if (Number.isFinite(current)) {
+    state.hasSensorData = true;
+    clearTimeout(noteTimer);
+    if (previousAt && Number.isFinite(previous)) {
+      const dt = now - previousAt;
+      if (dt >= 8 && dt <= 160) {
+        const delta = angleDifference(current, previous);
+        const rate = clamp(delta * 1000 / dt, -360, 360);
+        state.orientationAngularRate = round(state.orientationAngularRate * 0.4 + rate * 0.6, 2);
+      } else if (dt > 160) state.orientationAngularRate = 0;
+    }
+    state.lastOrientationAt = now;
+  }
   renderSensor();
 });
 window.addEventListener('devicemotion', event => {
@@ -236,13 +253,14 @@ window.addEventListener('devicemotion', event => {
     state.sensorClock = now; state.sensorEvents = 0;
   }
   if (state.holding) {
-    state.samples.push({ t: now, accel: { ...state.acceleration }, rotation: { ...state.rotation } });
+    state.samples.push({ t: now, accel: { ...state.acceleration }, rotation: { ...state.rotation },
+      orientationRate: state.orientationAngularRate });
     if (state.samples.length > 100) state.samples.shift();
     if (now - state.lastMotionSent >= 50) {
       state.lastMotionSent = now;
       send({ type: 'motion', seq: ++state.seq, t: Date.now(),
         aim: normalizedAim(state.orientation.gamma, state.centerGamma),
-        accel: round(magnitude(state.acceleration)), gyro: round(magnitude(state.rotation)), holding: true });
+        accel: round(magnitude(state.acceleration)), gyro: round(Math.max(magnitude(state.rotation), Math.abs(state.orientationAngularRate))), holding: true });
     }
   }
   renderSensor();
@@ -252,12 +270,12 @@ function renderSensor(force = false) {
   if (!force && now - state.lastRender < 65) return;
   state.lastRender = now;
   const angle = Number.isFinite(state.orientation.gamma) ?
-    Math.round((normalizedAim(state.orientation.gamma, state.centerGamma) * 28) * 10) / 10 : 0;
-  const normalized = clamp(angle / 28, -1, 1);
+    round(angleDifference(state.orientation.gamma, state.centerGamma), 1) : 0;
+  const normalized = normalizedAim(state.orientation.gamma, state.centerGamma);
   el.aimLabel.textContent = `${angle > 0 ? '+' : ''}${angle.toFixed(1)}°`;
   el.aimMarker.style.left = `calc(${(50 + normalized * 45).toFixed(1)}% - 11px)`;
   el.accel.textContent = magnitude(state.acceleration).toFixed(1);
-  el.rotation.textContent = Math.round(magnitude(state.rotation)).toString();
+  el.rotation.textContent = Math.round(Math.max(magnitude(state.rotation), Math.abs(state.orientationAngularRate))).toString();
   el.hz.textContent = String(state.sensorHz);
 }
 function startHold(event) {
