@@ -38,7 +38,7 @@ struct Duck: Identifiable {
                 if self.centerYaw == nil { self.centerYaw = m.attitude.yaw; self.centerPitch = m.attitude.pitch }
                 let dx = atan2(sin(m.attitude.yaw - (self.centerYaw ?? 0)), cos(m.attitude.yaw - (self.centerYaw ?? 0)))
                 let dy = m.attitude.pitch - (self.centerPitch ?? 0)
-                self.aim = CGPoint(x: min(0.98,max(0.02,0.5 + dx * self.sensitivity)), y: min(0.94,max(0.06,0.5 - dy * self.sensitivity)))
+                self.aim = CGPoint(x: min(0.98,max(0.02,0.5 - dx * self.sensitivity)), y: min(0.94,max(0.06,0.5 - dy * self.sensitivity)))
             }
         }
     }
