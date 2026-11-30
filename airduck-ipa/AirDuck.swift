@@ -143,7 +143,8 @@ private struct AngularRatePredictor {
     }
 
     func predictedAngles(yaw: Double, pitch: Double,
-                         now: CFTimeInterval, extraMs: Double) -> (Double, Double, Double) {
+                         now: CFTimeInterval, extraMs: Double,
+                         quietPrediction: Bool = false) -> (Double, Double, Double) {
         guard let estimate = prediction, extraMs > 0 else { return (yaw, pitch, 0) }
         let age = now - estimate.newestTime
         guard age >= 0, age <= 0.06 else { return (yaw, pitch, 0) }
@@ -158,9 +159,21 @@ private struct AngularRatePredictor {
         // camera exposure and must NOT be used as a prediction horizon.
         let horizon = min(0.060, (extraMs + min(age, 0.015) * 1000) / 1000)
                       * estimate.quality
+
+        // Quiet lead attenuates ONLY the extrapolated component on slow,
+        // tremulous wrist movement. Raw Core Motion attitude stays untouched,
+        // so there is no extra aiming latency or positional dead zone.
+        // Smoothstep prevents a sudden on/off jump at the threshold.
+        func leadGain(_ speed: Double) -> Double {
+            guard quietPrediction else { return 1.0 }
+            let t = min(1.0, max(0.0, (abs(speed) - 0.12) / 0.43))
+            return t * t * (3.0 - 2.0 * t)
+        }
+        let yawLead = estimate.yawRate * horizon * leadGain(estimate.yawRate)
+        let pitchLead = estimate.pitchRate * horizon * leadGain(estimate.pitchRate)
         return (
-            yaw + estimate.yawRate * horizon,
-            pitch + estimate.pitchRate * horizon,
+            yaw + yawLead,
+            pitch + pitchLead,
             horizon * 1000
         )
     }
@@ -253,6 +266,7 @@ struct FivePointSight {
     @Published private(set) var customAimEnabled = false
     @Published private(set) var customAimGain = 1.0
     @Published private(set) var customLeadMS = 0.0
+    @Published private(set) var quietPredictionEnabled = true
     @Published var diagnosticControlRevision = 0
     @Published var measuredMotionHz = 0
     @Published var measuredARHz = 0
@@ -671,6 +685,13 @@ struct FivePointSight {
     func setCustomLead(_ ms: Double) {
         customLeadMS = min(60, max(0, ms))
         customAimEnabled = true
+        diagnosticControlRevision += 1
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    func setQuietPrediction(_ enabled: Bool) {
+        guard quietPredictionEnabled != enabled else { return }
+        quietPredictionEnabled = enabled
         diagnosticControlRevision += 1
         UISelectionFeedbackGenerator().selectionChanged()
     }
@@ -1165,7 +1186,8 @@ struct FivePointSight {
         if leadMilliseconds <= 0 && gain == 1 { return rawAim }
         let lead = responseEstimator.predictedAngles(
             yaw: yawOffset, pitch: pitchOffset,
-            now: now, extraMs: leadMilliseconds
+            now: now, extraMs: leadMilliseconds,
+            quietPrediction: quietPredictionEnabled
         )
         return projectAim(
             rawSightVector(yaw: lead.0, pitch: lead.1),
@@ -1965,6 +1987,38 @@ struct Phone: View {
                               game.responseProfile.gain, game.responseProfile.leadMs))
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundStyle(.cyan)
+                HStack(spacing: 5) {
+                    Button {
+                        game.setQuietPrediction(false)
+                    } label: {
+                        Text("Прямой прогноз")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(!game.quietPredictionEnabled ? Color.black : Color.white)
+                            .frame(maxWidth: .infinity, minHeight: 42)
+                            .background(
+                                !game.quietPredictionEnabled ? Color.cyan : Color.white.opacity(0.12),
+                                in: RoundedRectangle(cornerRadius: 8)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    Button {
+                        game.setQuietPrediction(true)
+                    } label: {
+                        Text("Меньше дрожи")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(game.quietPredictionEnabled ? Color.black : Color.white)
+                            .frame(maxWidth: .infinity, minHeight: 42)
+                            .background(
+                                game.quietPredictionEnabled ? Color.cyan : Color.white.opacity(0.12),
+                                in: RoundedRectangle(cornerRadius: 8)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+                Text("Антидрожание уменьшает только предсказанный сдвиг при медленных колебаниях. Реальное движение руки и калибровка не фильтруются.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.72))
+                    .fixedSize(horizontal: false, vertical: true)
                 Text("136 мс — измерение с камерой, а НЕ заданный прогноз. Упреждение уменьшается при неуверенной скорости и выключается при покое.")
                     .font(.system(size: 10))
                     .foregroundStyle(.white.opacity(0.7))
