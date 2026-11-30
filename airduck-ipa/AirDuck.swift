@@ -578,37 +578,106 @@ struct DuckArt: View {
 
 struct TVGame: View {
     @ObservedObject var game: Game
+
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                LinearGradient(colors: [.cyan, Color(red: 0.25, green: 0.62, blue: 0.87)], startPoint: .top, endPoint: .bottom)
-                Circle().fill(.white.opacity(0.85)).frame(width: 120, height: 40).position(x: geo.size.width * 0.2, y: geo.size.height * 0.2)
-                Circle().fill(.white.opacity(0.8)).frame(width: 160, height: 46).position(x: geo.size.width * 0.73, y: geo.size.height * 0.3)
-                Ellipse().fill(Color(red: 0.08, green: 0.42, blue: 0.19)).frame(width: geo.size.width * 1.6, height: geo.size.height * 0.6).position(x: geo.size.width * 0.5, y: geo.size.height * 1.03)
-                ForEach(game.ducks) { duck in
-                    DuckArt(right: duck.vx > 0).position(x: geo.size.width * duck.x, y: geo.size.height * duck.y)
-                }
-                ZStack {
-                    Circle().stroke(game.fired ? .red : .white, lineWidth: 3).frame(width: 41, height: 41)
-                    Rectangle().fill(.white).frame(width: 58, height: 2)
-                    Rectangle().fill(.white).frame(width: 2, height: 58)
-                }.position(x: geo.size.width * game.aim.x, y: geo.size.height * game.aim.y)
-                VStack {
-                    HStack {
-                        Text("DUCK AIRPLAY")
-                        Spacer()
-                        Text("РАУНД \(game.round)     ПОПАДАНИЯ \(game.hits)/10     ОЧКИ \(game.score)")
-                    }.font(.system(size: 22, weight: .black, design: .monospaced)).foregroundColor(.white).shadow(radius: 3)
-                    Spacer()
-                    if !game.playing {
-                        Text(game.calibrated ? "ГОТОВО · НАЧНИ ИГРУ НА iPHONE" : "НАСТРОЙ ПРИЦЕЛ НА iPHONE")
-                            .font(.system(size: 22, weight: .black))
-                            .foregroundStyle(.white)
-                            .padding(12)
-                            .background(.black.opacity(0.65))
+                if let target = game.calibrationPoint,
+                   let step = game.calibrationStep {
+                    Color(red: 0.055, green: 0.085, blue: 0.13)
+
+                    // High contrast target on the actual AirPlay television,
+                    // not a software crosshair to aim with.
+                    let diameter = max(18, min(84, geo.size.height * 0.17))
+                    ZStack {
+                        Circle()
+                            .stroke(Color.yellow, lineWidth: 4)
+                            .frame(width: diameter, height: diameter)
+                        Circle()
+                            .fill(.yellow)
+                            .frame(width: diameter * 0.15, height: diameter * 0.15)
+                        Rectangle()
+                            .fill(.yellow)
+                            .frame(width: diameter * 1.4, height: 2)
+                        Rectangle()
+                            .fill(.yellow)
+                            .frame(width: 2, height: diameter * 1.4)
                     }
-                }.padding(24)
-            }.clipped()
+                    .shadow(color: .yellow.opacity(0.5), radius: 12)
+                    .position(x: geo.size.width * target.x,
+                              y: geo.size.height * target.y)
+
+                    VStack(spacing: 8) {
+                        Text("НАВОДИ IPHONE НА ЖЁЛТУЮ ТОЧКУ")
+                            .font(.system(size: min(30, max(11, geo.size.height * 0.04)),
+                                          weight: .black))
+                            .foregroundStyle(.white)
+                        Spacer()
+                        Text("\(step + 1)/5 · \(game.calibrationPointName)")
+                            .font(.system(size: min(28, max(12, geo.size.height * 0.036)),
+                                          weight: .black))
+                            .foregroundStyle(.yellow)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
+                    }
+                    .padding(max(8, geo.size.height * 0.035))
+                } else {
+                    LinearGradient(colors: [
+                        .cyan, Color(red: 0.25, green: 0.62, blue: 0.87)
+                    ], startPoint: .top, endPoint: .bottom)
+                    Circle()
+                        .fill(.white.opacity(0.85))
+                        .frame(width: 120, height: 40)
+                        .position(x: geo.size.width * 0.2, y: geo.size.height * 0.2)
+                    Circle()
+                        .fill(.white.opacity(0.8))
+                        .frame(width: 160, height: 46)
+                        .position(x: geo.size.width * 0.73, y: geo.size.height * 0.3)
+                    Ellipse()
+                        .fill(Color(red: 0.08, green: 0.42, blue: 0.19))
+                        .frame(width: geo.size.width * 1.6,
+                               height: geo.size.height * 0.6)
+                        .position(x: geo.size.width * 0.5, y: geo.size.height * 1.03)
+                    ForEach(game.ducks) { duck in
+                        DuckArt(right: duck.vx > 0)
+                            .position(x: geo.size.width * duck.x,
+                                      y: geo.size.height * duck.y)
+                    }
+                    ZStack {
+                        Circle()
+                            .stroke(game.fired ? .red : .white, lineWidth: 3)
+                            .frame(width: 41, height: 41)
+                        Rectangle().fill(.white).frame(width: 58, height: 2)
+                        Rectangle().fill(.white).frame(width: 2, height: 58)
+                    }
+                    .position(x: geo.size.width * game.aim.x,
+                              y: geo.size.height * game.aim.y)
+
+                    VStack {
+                        HStack {
+                            Text("DUCK AIRPLAY")
+                            Spacer()
+                            Text("РАУНД \(game.round)  ПОПАДАНИЯ \(game.hits)/10  ОЧКИ \(game.score)")
+                        }
+                        .font(.system(size: 22, weight: .black, design: .monospaced))
+                        .foregroundColor(.white)
+                        .shadow(radius: 3)
+                        Spacer()
+                        if !game.playing {
+                            Text(game.calibrated
+                                 ? "ПРОВЕРЬ ПРИЦЕЛ · НАЧНИ ИГРУ НА IPHONE"
+                                 : "ВЫПОЛНИ КАЛИБРОВКУ НА IPHONE")
+                                .font(.system(size: 22, weight: .black))
+                                .foregroundStyle(.white)
+                                .padding(12)
+                                .background(.black.opacity(0.65))
+                        }
+                    }
+                    .padding(24)
+                }
+            }
+            .clipped()
         }
     }
 }
@@ -616,6 +685,7 @@ struct TVGame: View {
 struct Phone: View {
     @StateObject private var game = Game()
     @State private var triggerHeld = false
+    @State private var captureHeld = false
     @State private var showFineTuning = false
 
     private var shotTrigger: some View {
@@ -651,6 +721,70 @@ struct Phone: View {
             )
     }
 
+
+    private var calibrationControls: some View {
+        VStack(spacing: 14) {
+            Text("ШАГ \( (game.calibrationStep ?? 0) + 1) ИЗ 5")
+                .font(.title2.bold())
+                .foregroundStyle(.yellow)
+            Text(game.calibrationPointName)
+                .font(.title.bold())
+            Text("Смотри на телевизор. Направь на точку сам телефон, как пистолет, а НЕ программный прицел.")
+                .font(.footnote)
+                .multilineTextAlignment(.center)
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Image(systemName: "hand.point.right.fill")
+                        .font(.title2)
+                    Text("ДЕРЖИ\nПРАВОЙ\nРУКОЙ")
+                        .font(.caption.bold())
+                    Text("Удержи\n~0,5 с")
+                        .font(.caption2)
+                }
+                .frame(width: 82, alignment: .leading)
+                RoundedRectangle(cornerRadius: 30)
+                    .fill(captureHeld ? .orange : .yellow)
+                    .overlay {
+                        VStack(spacing: 10) {
+                            Image(systemName: "scope")
+                                .font(.system(size: 38, weight: .bold))
+                            Text("ЗАПИСАТЬ\nТОЧКУ")
+                                .font(.title3.bold())
+                                .multilineTextAlignment(.center)
+                            Text("БОЛЬШИМ ПАЛЬЦЕМ")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        .foregroundStyle(.black)
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 30))
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { _ in
+                                guard !captureHeld else { return }
+                                captureHeld = true
+                                game.captureCalibrationPoint()
+                            }
+                            .onEnded { _ in
+                                captureHeld = false
+                            }
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(height: 210)
+            Text(game.calibrationMessage)
+                .font(.footnote.bold())
+                .foregroundStyle(.yellow)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+            Button("ОТМЕНИТЬ КАЛИБРОВКУ") {
+                game.cancelFivePointCalibration()
+            }
+            .font(.subheadline)
+            .buttonStyle(.bordered)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
     private var setupControls: some View {
         ScrollView {
             VStack(alignment: .trailing, spacing: 12) {
@@ -660,11 +794,28 @@ struct Phone: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 Button {
+                    game.startFivePointCalibration()
+                } label: {
+                    Text("КАЛИБРОВКА ПО 5 ТОЧКАМ")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity, minHeight: 62)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!game.canCalibrate)
+
+                if !game.calibrationQuality.isEmpty {
+                    Text(game.calibrationQuality)
+                        .font(.footnote.bold())
+                        .foregroundStyle(.green)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                Button {
                     game.recenter()
                 } label: {
-                    Text("ЦЕНТРОВАТЬ ПРИЦЕЛ")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity, minHeight: 56)
+                    Text("БЫСТРАЯ ЦЕНТРОВКА (1 ТОЧКА)")
+                        .font(.subheadline.bold())
+                        .frame(maxWidth: .infinity, minHeight: 46)
                 }
                 .buttonStyle(.bordered)
                 .disabled(!game.canCalibrate)
@@ -736,6 +887,7 @@ struct Phone: View {
                         }
                     }
                     .padding(.top, 8)
+                    .disabled(!game.calibrationQuality.isEmpty)
                 } label: {
                     Text("Тонкая настройка прицела")
                         .font(.subheadline.bold())
@@ -768,7 +920,9 @@ struct Phone: View {
             }
             .font(.subheadline.bold())
 
-            if game.playing {
+            if game.calibrationStep != nil {
+                calibrationControls
+            } else if game.playing {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 9) {
                         Image(systemName: "hand.point.right.fill")
