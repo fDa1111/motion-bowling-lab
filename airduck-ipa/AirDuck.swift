@@ -96,10 +96,13 @@ struct FivePointSight {
     @Published var yawDegrees = 0.0
     @Published var lateralCm = 0.0
     @Published var trackingLossCount = 0
+    @Published var gameLoopFPS = 0
 
     private var generated = 0
     private var displayLink: CADisplayLink?
     private var lastFrameTime: CFTimeInterval?
+    private var fpsSampleStart: CFTimeInterval?
+    private var fpsFrames = 0
     private let motion = CMMotionManager()
     private let arSession = ARSession()
     private var sessionStarted = false
@@ -533,6 +536,18 @@ struct FivePointSight {
     @objc private func onDisplayFrame(_ displayLink: CADisplayLink) {
         accumulateSightReading(at: CACurrentMediaTime())
         let now = displayLink.targetTimestamp
+        if let start = fpsSampleStart {
+            fpsFrames += 1
+            let period = now - start
+            if period >= 0.85 {
+                let measured = Int((Double(fpsFrames) / period).rounded())
+                if gameLoopFPS != measured { gameLoopFPS = measured }
+                fpsSampleStart = now
+                fpsFrames = 0
+            }
+        } else {
+            fpsSampleStart = now
+        }
         defer { lastFrameTime = now }
         guard let last = lastFrameTime else {
             aim = rawAim
@@ -598,8 +613,91 @@ struct DuckArt: View {
     }
 }
 
+
+struct DisplayRateSample: Equatable {
+    var fps = 0
+    var screenMaximum = 0
+    var isExternal = false
+}
+
+final class SceneFrameRateSensor: UIView {
+    var onReading: ((DisplayRateSample) -> Void)?
+    private var displayLink: CADisplayLink?
+    private var attachedScene: UIWindowScene?
+    private var firstFrameTime: CFTimeInterval?
+    private var count = 0
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        displayLink?.invalidate()
+        displayLink = nil
+        firstFrameTime = nil
+        count = 0
+        guard let scene = window?.windowScene else { return }
+        attachedScene = scene
+
+        // iOS provides a scene-specific display link. A normal CADisplayLink
+        // would only measure the iPhone, even if this view is on another screen.
+        guard let link = scene.displayLink(target: self,
+                                           selector: #selector(onVSync(_:))) else {
+            return
+        }
+        let requested = Float(min(120, max(30, scene.screen.maximumFramesPerSecond)))
+        link.preferredFrameRateRange = CAFrameRateRange(
+            minimum: Float(min(30, Int(requested))),
+            maximum: requested,
+            preferred: requested
+        )
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    @objc private func onVSync(_ link: CADisplayLink) {
+        let now = link.timestamp
+        guard now.isFinite, now > 0 else { return }
+        guard let first = firstFrameTime else {
+            firstFrameTime = now
+            return
+        }
+        count += 1
+        let elapsed = now - first
+        guard elapsed >= 0.85 else { return }
+        let measured = Int((Double(count) / elapsed).rounded())
+        let screen = attachedScene?.screen
+        let sample = DisplayRateSample(
+            fps: measured,
+            screenMaximum: screen?.maximumFramesPerSecond ?? 0,
+            isExternal: screen.map { $0 !== UIScreen.main } ?? false
+        )
+        onReading?(sample)
+        firstFrameTime = now
+        count = 0
+    }
+
+    deinit {
+        displayLink?.invalidate()
+    }
+}
+
+struct SceneFrameRateProbe: UIViewRepresentable {
+    let onReading: (DisplayRateSample) -> Void
+
+    func makeUIView(context: Context) -> SceneFrameRateSensor {
+        let view = SceneFrameRateSensor(frame: .zero)
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.onReading = onReading
+        return view
+    }
+
+    func updateUIView(_ uiView: SceneFrameRateSensor, context: Context) {
+        uiView.onReading = onReading
+    }
+}
+
 struct TVGame: View {
     @ObservedObject var game: Game
+    @State private var displayRate = DisplayRateSample()
 
     var body: some View {
         GeometryReader { geo in
@@ -700,6 +798,36 @@ struct TVGame: View {
                 }
             }
             .clipped()
+            .background(alignment: .topLeading) {
+                SceneFrameRateProbe { newRate in
+                    if displayRate != newRate {
+                        displayRate = newRate
+                    }
+                }
+                .frame(width: 1, height: 1)
+                .allowsHitTesting(false)
+            }
+            .overlay(alignment: .topTrailing) {
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("ЦИКЛ: \(game.gameLoopFPS) FPS")
+                    Text(displayRate.fps > 0
+                         ? "ЭКРАН: \(displayRate.fps) FPS"
+                         : "ЭКРАН: измерение...")
+                    Text(displayRate.screenMaximum > 0
+                         ? "ЛИМИТ: \(displayRate.screenMaximum) Гц"
+                         : "ЛИМИТ: нет данных")
+                    Text(displayRate.isExternal
+                         ? "ВНЕШНЯЯ СЦЕНА"
+                         : "СЦЕНА iPHONE")
+                        .foregroundStyle(.yellow)
+                }
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                .foregroundStyle(.white)
+                .padding(6)
+                .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 6))
+                .padding(5)
+                .allowsHitTesting(false)
+            }
         }
     }
 }
