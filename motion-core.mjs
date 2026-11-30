@@ -2,6 +2,13 @@
 export const clamp = (n, min, max) => Math.min(max, Math.max(min, n));
 export const round = (n, d = 2) => Number(n.toFixed(d));
 export const magnitude = v => v && [v.x,v.y,v.z].every(Number.isFinite) ? Math.hypot(v.x,v.y,v.z) : 0;
+/** DeviceMotionEvent.rotationRate exposes alpha/beta/gamma, NOT x/y/z. */
+export const rotationRateVector = v => Object.fromEntries(['alpha','beta','gamma'].map(
+  axis => [axis, Number.isFinite(v?.[axis]) ? v[axis] : null]));
+export const rotationMagnitude = v => {
+  if (!v || ![v.alpha,v.beta,v.gamma].some(Number.isFinite)) return 0;
+  return Math.hypot(...[v.alpha,v.beta,v.gamma].map(n => Number.isFinite(n) ? n : 0));
+};
 export const angleDifference = (value, base) => ((value - base + 540) % 360) - 180;
 export const normalizedAim = (gamma, centerGamma) => {
   if (!Number.isFinite(gamma) || !Number.isFinite(centerGamma)) return 0;
@@ -19,13 +26,15 @@ export function estimateThrow(samples, releasedAt, gamma, centerGamma) {
     weightedSum += accel * weight;
     weightSum += weight;
     if (age <= 220) {
-      // Sideward wrist motion controls arcade hook. A forward swing's alpha
-      // rotation is a poor spin estimator and is only a weak last fallback.
-      const rate = Number.isFinite(s.orientationRate) ? s.orientationRate
-        : Number.isFinite(s.rotation?.gamma) && Math.abs(s.rotation.gamma) > 1 ? s.rotation.gamma
-        : Number.isFinite(s.rotation?.alpha) ? s.rotation.alpha * 0.18 : 0;
-      if (Number.isFinite(rate)) {
-        twist += clamp(rate, -360, 360) * weight;
+      // First three controlled iPhone throws: alpha≈0 straight, -65 right, +85 left.
+      // Gamma is reserved for aim; beta largely follows the arm's forward swing.
+      // Map minus alpha to screen-positive hook; never infer it from gamma.
+      const alphaRate = s.orientationRates?.alpha;
+      if (Number.isFinite(alphaRate)) {
+        const rate = clamp(-alphaRate, -360, 360);
+        // Reduce low-frequency hand jitter around a nominal straight throw.
+        const deadzone = Math.sign(rate) * Math.max(0, Math.abs(rate) - 10);
+        twist += deadzone * weight;
         twistWeight += weight;
       }
     }
@@ -35,7 +44,7 @@ export function estimateThrow(samples, releasedAt, gamma, centerGamma) {
   // Smooth response: normal swings no longer hit 100% from a single spike.
   const power = recent.length ? clamp(0.04 + 0.92 * -Math.expm1(-intensity / 20), 0.04, 0.97) : 0.04;
   const angularRate = twistWeight ? twist / twistWeight : 0;
-  const spin = clamp(Math.tanh(angularRate / 260) * 0.78, -0.8, 0.8);
+  const spin = clamp(Math.tanh(angularRate / 170) * 0.78, -0.8, 0.8);
   return { power: round(power, 3), aim: normalizedAim(gamma, centerGamma), spin: round(spin, 3),
     features: { rawPeakAcceleration: round(rawPeak), weightedPeakAcceleration: round(weightedPeak),
       weightedMeanAcceleration: round(weightedMean), sampleCount: recent.length } };
