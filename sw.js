@@ -1,1 +1,42 @@
-const CACHE='motion-bowling-shell-v4',PREFIX='motion-bowling-shell-';const ASSETS=['./','./index.html','./styles.css','./controller.mjs','./motion-core.mjs','./pwa.js','./manifest.webmanifest','./icon.svg','./icon-192.png','./icon-512.png'];self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.addAll(ASSETS)).then(()=>self.skipWaiting())));self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x.startsWith(PREFIX)&&x!==CACHE).map(x=>caches.delete(x)))).then(()=>self.clients.claim())));self.addEventListener('fetch',e=>{const req=e.request;if(req.method!=='GET')return;const url=new URL(req.url);if(url.origin!==self.location.origin)return;if(req.mode==='navigate'){e.respondWith(fetch(req).catch(async()=>await(await caches.open(CACHE)).match('./index.html')||Response.error()));return;}if(url.search||!ASSETS.some(x=>new URL(x,self.registration.scope).pathname===url.pathname))return;e.respondWith(fetch(req).then(async r=>{if(r.ok){const c=await caches.open(CACHE);await c.put(req,r.clone());}return r;}).catch(()=>caches.match(req)));});
+/* Motion Bowling Lab: offline shell, v5. Keep controller code up to date. */
+const CACHE = 'motion-bowling-shell-v5';
+const PREFIX = 'motion-bowling-shell-';
+const ASSETS = [
+  './', './index.html', './manifest.webmanifest', './icon.svg',
+  './icon-192.png', './icon-512.png',
+  './styles.css', './controller.mjs', './motion-core.mjs', './pwa.js',
+  './styles.css?v=0.3', './controller.mjs?v=0.3',
+  './motion-core.mjs?v=0.3', './pwa.js?v=0.3'
+];
+self.addEventListener('install', event => {
+  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(ASSETS)).then(() => self.skipWaiting()));
+});
+self.addEventListener('activate', event => {
+  event.waitUntil(caches.keys()
+    .then(keys => Promise.all(keys.filter(key => key.startsWith(PREFIX) && key !== CACHE)
+      .map(key => caches.delete(key))))
+    .then(() => self.clients.claim()));
+});
+self.addEventListener('message', event => {
+  if (event.data?.type === 'SKIP_WAITING') self.skipWaiting();
+});
+self.addEventListener('fetch', event => {
+  const request = event.request;
+  if (request.method !== 'GET') return;
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin) return;
+  if (request.mode === 'navigate') {
+    event.respondWith(fetch(request).catch(async () =>
+      (await caches.open(CACHE)).match('./index.html') || Response.error()));
+    return;
+  }
+  const known = ASSETS.some(path => new URL(path, self.registration.scope).href === url.href);
+  if (!known) return;
+  event.respondWith(fetch(request).then(async response => {
+    if (response.ok) {
+      const cache = await caches.open(CACHE);
+      await cache.put(request, response.clone());
+    }
+    return response;
+  }).catch(() => caches.match(request)));
+});
