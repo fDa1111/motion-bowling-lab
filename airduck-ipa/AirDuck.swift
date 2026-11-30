@@ -95,6 +95,8 @@ struct FivePointSight {
     @Published var testHorizontalOnly = false
     @Published var yawDegrees = 0.0
     @Published var lateralCm = 0.0
+    @Published var trackingLossCount = 0
+    @Published var yawCorrectionDegrees = 0.0
 
     private var generated = 0
     private var displayLink: CADisplayLink?
@@ -108,6 +110,15 @@ struct FivePointSight {
     private var pitchOffset = 0.0
     private var arReferencePosition: simd_float3?
     private var arReferenceRight: simd_float3?
+    private var arReferenceForward: simd_float3?
+    private var visualYawCorrection = 0.0
+    private var previousVisualYaw: Double?
+    private var previousVisualTime: CFTimeInterval?
+    private var stableSince: CFTimeInterval?
+    private var trackingRecoveredAt: CFTimeInterval = 0
+    private var wasTrackingNormal = false
+    private var lastGoodARPosition: simd_float3?
+    private var lastGoodARFrameTime: TimeInterval?
     private var physicalOffset = CGPoint.zero
     private var smoothedLateralMeters: Double?
     private var previousARFrameTime: TimeInterval?
@@ -123,6 +134,7 @@ struct FivePointSight {
         updateAim()
         score = 0
         round = 1
+        trackingLossCount = 0
         restartRound()
     }
 
@@ -154,9 +166,13 @@ struct FivePointSight {
                         self.centerYaw = sample.attitude.yaw
                         self.centerPitch = sample.attitude.pitch
                     }
-                    self.yawOffset = atan2(
-                        sin(sample.attitude.yaw - (self.centerYaw ?? 0)),
-                        cos(sample.attitude.yaw - (self.centerYaw ?? 0))
+                    let relativeYaw = self.wrapAngle(
+                        sample.attitude.yaw - (self.centerYaw ?? 0)
+                    )
+                    // Gyro still drives high-rate, latency-free aiming.
+                    // Vision provides only a slowly corrected heading reference.
+                    self.yawOffset = self.wrapAngle(
+                        relativeYaw - self.visualYawCorrection
                     )
                     self.pitchOffset = sample.attitude.pitch - (self.centerPitch ?? 0)
                     if !self.playing {
@@ -181,12 +197,21 @@ struct FivePointSight {
         }
         yawOffset = 0
         pitchOffset = 0
+        visualYawCorrection = 0
+        yawCorrectionDegrees = 0
+        previousVisualYaw = nil
+        previousVisualTime = nil
+        stableSince = nil
+        trackingRecoveredAt = CACurrentMediaTime()
         yawDegrees = 0
         lateralCm = 0
         smoothedLateralMeters = nil
         previousARFrameTime = nil
         arReferencePosition = nil
         arReferenceRight = nil
+        arReferenceForward = nil
+        lastGoodARPosition = nil
+        lastGoodARFrameTime = nil
         physicalOffset = .zero
         smoothedLateralMeters = nil
         previousARFrameTime = nil
@@ -366,8 +391,15 @@ struct FivePointSight {
         arSession.delegateQueue = .main
         trackingStatus = "ARKit: ищу ориентиры комнаты..."
         positionReady = false
+        wasTrackingNormal = false
+        stableSince = nil
+        previousVisualYaw = nil
+        previousVisualTime = nil
         arReferencePosition = nil
         arReferenceRight = nil
+        arReferenceForward = nil
+        lastGoodARPosition = nil
+        lastGoodARFrameTime = nil
         sessionStarted = true
         arSession.run(configuration, options: [.resetTracking, .removeExistingAnchors])
     }
@@ -390,6 +422,15 @@ struct FivePointSight {
         arReferenceRight = simd_normalize(
             simd_cross(normalizedForward, simd_float3(0, 1, 0))
         )
+        arReferenceForward = normalizedForward
+        visualYawCorrection = 0
+        yawCorrectionDegrees = 0
+        previousVisualYaw = nil
+        previousVisualTime = nil
+        stableSince = nil
+        trackingRecoveredAt = CACurrentMediaTime()
+        lastGoodARPosition = nil
+        lastGoodARFrameTime = nil
         physicalOffset = .zero
         smoothedLateralMeters = 0
         previousARFrameTime = nil
@@ -398,17 +439,126 @@ struct FivePointSight {
         lateralCm = 0
     }
 
+    // Keep the angular representation continuous across +pi / -pi.
+    private func wrapAngle(_ radians: Double) -> Double {
+        atan2(sin(radians), cos(radians))
+    }
+
+    // The two orientation systems have separate reference frames. We use
+    // CoreMotion for immediate 120 Hz responsiveness, and visual-inertial
+    // ARKit heading to remove the slow bias that develops during rapid sweeps.
+    // Reconciliation is only allowed when both trackers say the phone is
+    // stationary. No low-pass filtering is added to the actual crosshair.
+    private func reconcileVisualHeading(
+        _ transform: simd_float4x4,
+        frameTime: CFTimeInterval
+    ) {
+        guard let referenceForward = arReferenceForward,
+              let referenceRight = arReferenceRight,
+              let sample = motion.deviceMotion else {
+            return
+        }
+
+        let cameraForward = simd_float3(
+            -transform.columns.2.x,
+            -transform.columns.2.y,
+            -transform.columns.2.z
+        )
+        let horizon = simd_float3(cameraForward.x, 0, cameraForward.z)
+        guard simd_length(horizon) > 0.07 else { return }
+        let direction = simd_normalize(horizon)
+
+        // Positive visionHeading = pointing to the RIGHT of calibrated center.
+        // CoreMotion yaw has the opposite sign for our portrait gun grip.
+        let visionHeading = atan2(
+            Double(simd_dot(direction, referenceRight)),
+            Double(simd_dot(direction, referenceForward))
+        )
+        let visualSpeed: Double
+        if let old = previousVisualYaw, let previous = previousVisualTime {
+            let dt = max(0.008, frameTime - previous)
+            visualSpeed = abs(wrapAngle(visionHeading - old)) / dt
+        } else {
+            visualSpeed = .infinity
+        }
+        previousVisualYaw = visionHeading
+        previousVisualTime = frameTime
+
+        let rates = sample.rotationRate
+        let gyroSpeed = sqrt(
+            rates.x * rates.x + rates.y * rates.y + rates.z * rates.z
+        )
+
+        let stationary = gyroSpeed < 0.20 && visualSpeed < 0.25
+        if !stationary {
+            stableSince = nil
+            return
+        }
+        if stableSince == nil { stableSince = frameTime }
+        guard let stableStart = stableSince,
+              frameTime - stableStart >= 0.35,
+              frameTime - trackingRecoveredAt >= 0.55,
+              let centerYaw = centerYaw else {
+            return
+        }
+
+        let gyroRelative = wrapAngle(sample.attitude.yaw - centerYaw)
+        let desiredCorrection = wrapAngle(gyroRelative + visionHeading)
+        let delta = wrapAngle(desiredCorrection - visualYawCorrection)
+
+        // Guard against stale ARKit poses after relocalization. A gradual
+        // correction of at most ~3 deg/second avoids sudden visual snapping.
+        guard abs(delta) < 0.45 else { return }
+        let dt = min(0.05, max(0.008, frameTime - (previousARFrameTime ?? frameTime - (1.0 / 60.0))))
+        let maxStep = 0.052 * dt
+        let step = max(-maxStep, min(maxStep, delta))
+        if abs(step) > 0.00001 {
+            visualYawCorrection = wrapAngle(visualYawCorrection + step)
+            if !playing {
+                yawCorrectionDegrees = visualYawCorrection * (180.0 / .pi)
+            }
+        }
+    }
+
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         switch frame.camera.trackingState {
         case .normal:
-            if arReferencePosition == nil {
-                setPositionReference(frame.camera.transform)
-            }
-            guard let origin = arReferencePosition, let right = arReferenceRight else { return }
             let transform = frame.camera.transform
+            let now = CACurrentMediaTime()
+            if !wasTrackingNormal {
+                wasTrackingNormal = true
+                trackingRecoveredAt = now
+                stableSince = nil
+                previousVisualYaw = nil
+                previousVisualTime = nil
+                lastGoodARPosition = nil
+                lastGoodARFrameTime = nil
+            }
+            if arReferencePosition == nil {
+                setPositionReference(transform)
+            }
+            guard var origin = arReferencePosition, let right = arReferenceRight else { return }
             let currentPosition = simd_float3(
                 transform.columns.3.x, transform.columns.3.y, transform.columns.3.z
             )
+
+            // ARKit can occasionally relocalize a world map by a large
+            // single-frame translation. Preserve the player's continuous
+            // screen position, rather than teleporting the gun crosshair.
+            if let previous = lastGoodARPosition,
+               let previousTime = lastGoodARFrameTime {
+                let elapsed = frame.timestamp - previousTime
+                let singleFrameJump = simd_length(currentPosition - previous)
+                if elapsed > 0 && elapsed < 0.060 && singleFrameJump > 0.16 {
+                    let jump = currentPosition - previous
+                    origin += jump
+                    arReferencePosition = origin
+                }
+            }
+            lastGoodARPosition = currentPosition
+            lastGoodARFrameTime = frame.timestamp
+
+            reconcileVisualHeading(transform, frameTime: now)
             let movement = currentPosition - origin
             let rightMeters = Double(simd_dot(movement, right))
             let upMeters = Double(movement.y)
@@ -443,7 +593,14 @@ struct FivePointSight {
             updateAim()
 
         case .limited(let reason):
+            if wasTrackingNormal { trackingLossCount += 1 }
+            wasTrackingNormal = false
             positionReady = false
+            stableSince = nil
+            previousVisualYaw = nil
+            previousVisualTime = nil
+            lastGoodARPosition = nil
+            lastGoodARFrameTime = nil
             switch reason {
             case .initializing:
                 trackingStatus = "ARKit: калибровка окружения..."
@@ -457,19 +614,29 @@ struct FivePointSight {
                 trackingStatus = "ARKit: временно нет точного положения"
             }
         case .notAvailable:
+            if wasTrackingNormal { trackingLossCount += 1 }
+            wasTrackingNormal = false
             positionReady = false
+            stableSince = nil
+            previousVisualYaw = nil
+            previousVisualTime = nil
+            lastGoodARPosition = nil
+            lastGoodARFrameTime = nil
             trackingStatus = "ARKit: положение недоступно, гироскоп работает"
         }
     }
 
     func session(_ session: ARSession, didFailWithError error: Error) {
         positionReady = false
+        wasTrackingNormal = false
         trackingStatus = "ARKit недоступен, гироскоп работает"
         sessionStarted = false
     }
 
     func sessionWasInterrupted(_ session: ARSession) {
         positionReady = false
+        wasTrackingNormal = false
+        stableSince = nil
         trackingStatus = "ARKit приостановлен"
     }
 
@@ -821,6 +988,15 @@ struct Phone: View {
                         .font(.footnote.bold())
                         .foregroundStyle(.green)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                if game.calibrated {
+                    Text(String(format: "Антидрейф: %.2f° · потерь ARKit: %d",
+                                game.yawCorrectionDegrees,
+                                game.trackingLossCount))
+                        .font(.caption.monospacedDigit())
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .foregroundStyle(.secondary)
                 }
 
                 Button {
