@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - airduck-ipa-build-20261130
+      - airduck-aim-lab-20261130
   workflow_dispatch:
 jobs:
   ios:
