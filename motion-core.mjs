@@ -40,3 +40,23 @@ export function estimateThrow(samples, releasedAt, gamma, centerGamma) {
     features: { rawPeakAcceleration: round(rawPeak), weightedPeakAcceleration: round(weightedPeak),
       weightedMeanAcceleration: round(weightedMean), sampleCount: recent.length } };
 }
+
+
+/** Diagnostic only: weighted signed rates during the last 300 ms before release.
+ *  This data never enters the TV/WebSocket wire protocol. */
+export function summarizeAxes(samples, releasedAt) {
+  const recent = samples.filter(s => Number.isFinite(s.t) && s.t <= releasedAt && releasedAt - s.t <= 300);
+  const summarize = property => Object.fromEntries(['alpha', 'beta', 'gamma'].map(axis => {
+    let sum = 0, total = 0;
+    for (const sample of recent) {
+      const v = sample[property]?.[axis];
+      if (!Number.isFinite(v)) continue;
+      const weight = Math.exp(-(releasedAt - sample.t) / 150);
+      sum += v * weight;
+      total += weight;
+    }
+    return [axis, total ? round(sum / total, 1) : null];
+  }));
+  return { samples: recent.length, orientationDegPerSec: summarize('orientationRates'),
+    motionDegPerSec: summarize('rotation') };
+}
