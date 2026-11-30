@@ -1,4 +1,4 @@
-/* Motion Bowling PWA installation and explicit update flow, v0.3 */
+/* Motion Bowling PWA installation and explicit update flow, v0.4 */
 (() => {
   const status = document.getElementById('pwaStatus');
   const guide = document.getElementById('installGuide');
@@ -8,9 +8,9 @@
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const report = message => { if (status) status.textContent = message; };
   if (guide && isIOS && !standalone) guide.hidden = false;
-  report(standalone ? 'PWA v0.3 установлено · офлайн-демо доступно · ↻ проверяет обновления'
+  report(standalone ? 'PWA v0.4 установлено · офлайн-демо доступно · ↻ проверяет обновления'
     : isIOS ? 'Для установки открой Safari → Поделиться → На экран Домой'
-    : 'Веб-контроллер v0.3 · можно установить как PWA');
+    : 'Веб-контроллер v0.4 · можно установить как PWA');
 
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.addEventListener('controllerchange', () => {
@@ -45,7 +45,7 @@
       // Reload through the network even when the update check fails.
     }
     const url = new URL(location.href);
-    url.searchParams.set('app_version', '0.3');
+    url.searchParams.set('app_version', '0.4');
     url.searchParams.set('refresh', String(Date.now()));
     location.replace(url.href);
   });
