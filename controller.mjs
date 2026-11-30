@@ -1,4 +1,4 @@
-import { estimateThrow, magnitude, normalizedAim, angleDifference, clamp, round } from './motion-core.mjs';
+import { estimateThrow, magnitude, normalizedAim, angleDifference, clamp, round } from './motion-core.mjs?v=0.3';
 
 const $ = id => document.getElementById(id);
 const el = {
