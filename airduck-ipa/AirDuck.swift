@@ -454,6 +454,8 @@ struct Phone: View {
                 }
                 Spacer(minLength: 8)
             } else {
+                ScrollView {
+                    VStack(spacing: 9) {
                 Text(game.calibrated
                      ? "Прицел откалиброван. Проверь движение в предварительном просмотре."
                      : "Наведи iPhone на центр телевизора. Прицел уже движется, даже до запуска игры.")
@@ -510,6 +512,9 @@ struct Phone: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+                    }
+                }
+                .scrollIndicators(.hidden)
             }
 
             Text(game.trackingStatus)
