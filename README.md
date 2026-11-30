@@ -97,3 +97,23 @@ This confirms the reported sign can be negative, but **does not prove accurate w
 To separate side-to-side aiming from the actual wrist twist, v0.5 records the weighted signed orientation rates (alpha, beta, gamma) and raw motion rates (alpha, beta, gamma) over the last 300 milliseconds before a release. The collapsible **Диагностика поворота кисти · 3 оси** panel shows up to six throws. Tap **Скопировать диагностику** and paste the JSON into chat after testing three actions: straight, right twist, left twist. It contains no player name, room code, token, server address, or full-resolution long sensor history.
 
 No changes to WebSocket messages or TV server protocol. Controller build v0.5, offline shell v7, ten unit tests.
+
+## v0.6: isolate throwing, steering and spin from iPhone measured axes
+
+First controlled three-throw diagnostic from a real iPhone in portrait orientation:
+
+| Gesture | alpha (deg/s) | beta (deg/s) | gamma (deg/s) | v0.5 aim | v0.5 spin |
+|---|---:|---:|---:|---:|---:|
+| Straight | +0.6 | +176.1 | +17.3 | -0.008 | +0.053 |
+| Right twist | -65.3 | +184.5 | +81.9 | +0.270 | +0.239 |
+| Left twist | +84.8 | +199.0 | -109.0 | -0.441 | -0.333 |
+
+**Interpretation, not absolute calibration:** beta appears to track forward swing; gamma follows lateral aiming; alpha varies in the opposite direction to the deliberate wrist twist while remaining approximately zero in the straight test.
+
+Changes: strength continues from acceleration (unchanged); gamma only controls the calibrated aiming direction; the signed hook now uses **minus alpha angular rate**, with a ±10 deg/s dead zone and smoothed saturation. Beta and gamma do not influence spin. Sign convention was derived from the three user-labeled gestures and may need to be reversed for other holding orientations.
+
+Another defect discovered from the user diagnostic: `motionDegPerSec` was `null` in all axes because the code read `event.rotationRate` through an `x,y,z` converter. The browser's `rotationRate` provides `alpha,beta,gamma`; v0.6 reads these correctly and shows native gyro measurements when available. The orientation-derived alpha signal continues to drive spin until physical testing verifies a native axis mapping.
+
+WebSocket protocol remains v1 with `power`, `aim`, `spin` numbers. No server-side updates necessary. PWA cache v8. Fourteen source-level automated test cases define the intended behaviour; physical validation on iPhone/Hisense is still required.
+
+Next field test: straight release, aimed right *without* twist, wrist twist right *without* changing target direction, then likewise left. This distinguishes coupling of yaw and wrist spin.
