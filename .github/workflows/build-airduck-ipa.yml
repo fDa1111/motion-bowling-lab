@@ -1,0 +1,39 @@
+name: Build Duck AirPlay IPA
+on:
+  push:
+    branches:
+      - airduck-ipa-build-20261130
+  workflow_dispatch:
+jobs:
+  ios:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate project and compile iOS app
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
+          cd airduck-ipa
+          xcodegen generate
+          xcodebuild -project AirDuck.xcodeproj -scheme AirDuck -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/airduck-derived" CODE_SIGNING_ALLOWED=NO build
+      - name: Create unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/airduck-export/Payload"
+          cp -R "$RUNNER_TEMP/airduck-derived/Build/Products/Release-iphoneos/AirDuck.app" "$RUNNER_TEMP/airduck-export/Payload/"
+          cd "$RUNNER_TEMP/airduck-export"
+          /usr/bin/zip -qry "$GITHUB_WORKSPACE/DuckAirPlay-unsigned.ipa" Payload
+          /usr/bin/unzip -t "$GITHUB_WORKSPACE/DuckAirPlay-unsigned.ipa"
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: DuckAirPlay-unsigned-IPA
+          path: DuckAirPlay-unsigned.ipa
+          retention-days: 30
+          if-no-files-found: error
