@@ -46,3 +46,15 @@ Settings → Pages → Deploy from a branch → main / (root). Установк�
 ## GitHub Pages diagnostics
 
 If the site displays GitHub's `There isn't a GitHub Pages site here` page, open **Settings → Pages** and verify that the publishing source is **Deploy from a branch**, branch **main**, folder **/(root)**, then click **Save**. Check **Actions** for a successful `pages-build-deployment` run before testing the PWA. The controller files already live in the repository root.
+
+## v0.2: adjustments after first iPhone screen recording
+
+The first iPhone recording confirms motion permission, ~60 Hz readings, acceleration measurements, and hold/release throwing. It also showed steering saturating at ±100% and zero displayed rotation.
+
+- Steering spans 70 degrees instead of 28; the displayed signed angle is the actual offset from calibrated center.
+- When iOS reports no useful angular rate for the selected axis, spin uses recent orientation changes as an **arcade heuristic**, not a physical measurement of ball spin.
+- Displayed angular-rate telemetry uses the same orientation-rate fallback.
+- Service worker shell uses a new cache version with online-first assets and offline fallback.
+- The JSON WebSocket protocol remains `v:1` and is unchanged.
+
+Close and reopen the installed PWA to activate the new service worker. Look for **CONTROLLER V0.2**.
