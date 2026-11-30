@@ -245,6 +245,15 @@ struct FivePointSight {
     @Published var measuredARHz = 0
     @Published var motionAgeMS = 0
 
+    // Photon timing lab: synchronized native CALayer flash commands.
+    // Results require a camera recording both physical screens; they cannot
+    // be inferred from CADisplayLink or the commanded timestamps alone.
+    @Published private(set) var lagTestActive = false
+    @Published private(set) var lagTestPulseIndex = 0
+    private var lagTestStartTime: CFTimeInterval = 0
+    private var lagTestBright = false
+    private var lagFlashViews: [WeakLagFlash] = []
+
     private var generated = 0
     private var displayLink: CADisplayLink?
     private var lastFrameTime: CFTimeInterval?
@@ -278,7 +287,7 @@ struct FivePointSight {
     private let angleSensitivity = 0.75
 
     func begin() {
-        guard calibrated, !playing, calibrationStep == nil else { return }
+        guard calibrated, !playing, calibrationStep == nil, !lagTestActive else { return }
         testHorizontalOnly = false
         // Keep the chosen diagnostic mode when starting a round.
         // Aim Lab is meant to allow live 60/120 and normal/gyro/auto comparisons.
@@ -287,6 +296,60 @@ struct FivePointSight {
         round = 1
         trackingLossCount = 0
         restartRound()
+    }
+
+    func startLagTest() {
+        guard !playing, calibrationStep == nil else { return }
+        lagTestPulseIndex = 0
+        lagTestBright = false
+        // Allow both native views to appear before the first flash.
+        lagTestStartTime = CACurrentMediaTime() + 3
+        lagTestActive = true
+        sendLagFlashToViews()
+    }
+
+    func stopLagTest() {
+        guard lagTestActive else { return }
+        lagTestActive = false
+        lagTestPulseIndex = 0
+        lagTestBright = false
+        sendLagFlashToViews()
+        lagFlashViews.removeAll()
+    }
+
+    func registerLagFlashView(_ view: NativeLagFlashView) {
+        lagFlashViews.removeAll { $0.view == nil || $0.view === view }
+        lagFlashViews.append(WeakLagFlash(view))
+        view.setBright(lagTestBright)
+    }
+
+    private func sendLagFlashToViews() {
+        lagFlashViews.removeAll { $0.view == nil }
+        for reference in lagFlashViews {
+            reference.view?.setBright(lagTestBright)
+        }
+    }
+
+    private func driveLagTest(at time: CFTimeInterval) {
+        guard lagTestActive else { return }
+        let elapsed = time - lagTestStartTime
+        var newPulse = 0
+        var newBright = false
+        if elapsed >= 0 {
+            let cycle = floor(elapsed)
+            newPulse = min(100000, Int(cycle) + 1)
+            let phase = elapsed - cycle
+            // One 300 ms white pulse per second, from 0.3 to 0.6 seconds.
+            // Phone and AirPlay receive the very same command in one call.
+            newBright = phase >= 0.30 && phase < 0.60
+        }
+        if newPulse != lagTestPulseIndex {
+            lagTestPulseIndex = newPulse
+        }
+        if newBright != lagTestBright {
+            lagTestBright = newBright
+            sendLagFlashToViews()
+        }
     }
 
     func setResponseProfile(_ profile: AimResponseProfile) {
@@ -821,6 +884,7 @@ struct FivePointSight {
         accumulateSightReading(at: CACurrentMediaTime())
         let now = displayLink.targetTimestamp
         let wallNow = CACurrentMediaTime()
+        driveLagTest(at: wallNow)
         if wallNow - lastMotionAgeUpdate >= 0.25 {
             if let latestMotionAt {
                 motionAgeMS = Int((max(0, wallNow - latestMotionAt) * 1000).rounded())
@@ -1101,6 +1165,85 @@ struct NativeAimReticle: UIViewRepresentable {
     }
 }
 
+
+// The white patch on the iPhone and on the AirPlay surface uses the same
+// instantaneous command, with implicit Core Animation animations disabled.
+// No screen's actual photon timing is measured inside this application.
+@MainActor final class WeakLagFlash {
+    weak var view: NativeLagFlashView?
+    init(_ view: NativeLagFlashView) { self.view = view }
+}
+
+@MainActor final class NativeLagFlashView: UIView {
+    private var lastBright: Bool?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        layer.borderColor = UIColor(white: 0.35, alpha: 1).cgColor
+        layer.borderWidth = 2
+        isUserInteractionEnabled = false
+        isOpaque = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("Storyboard is unsupported") }
+
+    func setBright(_ bright: Bool) {
+        guard lastBright != bright else { return }
+        lastBright = bright
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.backgroundColor = (bright ? UIColor.white : UIColor.black).cgColor
+        CATransaction.commit()
+    }
+}
+
+struct LagFlashPatch: UIViewRepresentable {
+    @ObservedObject var game: Game
+
+    func makeUIView(context: Context) -> NativeLagFlashView {
+        let view = NativeLagFlashView(frame: .zero)
+        game.registerLagFlashView(view)
+        return view
+    }
+
+    func updateUIView(_ uiView: NativeLagFlashView, context: Context) {
+        game.registerLagFlashView(uiView)
+    }
+}
+
+struct LagFlashPanel: View {
+    @ObservedObject var game: Game
+    let screenName: String
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Text("AIRPLAY LATENCY LAB · \(screenName)")
+                .font(.system(size: 18, weight: .black, design: .monospaced))
+                .foregroundStyle(.yellow)
+                .minimumScaleFactor(0.55)
+                .lineLimit(1)
+                .padding(.top, 14)
+            Text(game.lagTestPulseIndex == 0
+                 ? "ПОДГОТОВКА · 3 СЕК"
+                 : "ИМПУЛЬС №\(game.lagTestPulseIndex)")
+                .font(.system(size: 18, weight: .bold, design: .monospaced))
+                .foregroundStyle(.white)
+            LagFlashPatch(game: game)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Text("БЕЛАЯ ВСПЫШКА КАЖДУЮ СЕКУНДУ")
+                .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                .foregroundStyle(.white)
+                .minimumScaleFactor(0.6)
+                .lineLimit(1)
+                .padding(.bottom, 14)
+        }
+        .padding(.horizontal, 10)
+        .background(Color.black)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
 struct TVGame: View {
     @ObservedObject var game: Game
     let isExternalSurface: Bool
@@ -1114,7 +1257,10 @@ struct TVGame: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                if let target = game.calibrationPoint,
+                if game.lagTestActive && isExternalSurface {
+                    LagFlashPanel(game: game, screenName: "ТЕЛЕВИЗОР")
+                        .frame(width: geo.size.width, height: geo.size.height)
+                } else if let target = game.calibrationPoint,
                    let step = game.calibrationStep {
                     Color(red: 0.055, green: 0.085, blue: 0.13)
 
@@ -1226,7 +1372,8 @@ struct TVGame: View {
                 .allowsHitTesting(false)
             }
             .overlay(alignment: .topTrailing) {
-                VStack(alignment: .trailing, spacing: 2) {
+                if !game.lagTestActive {
+                    VStack(alignment: .trailing, spacing: 2) {
                     Text("ЦИКЛ: \(game.gameLoopFPS) FPS · ЦЕЛЬ \(game.gameLoopTargetFPS)")
                     Text(displayRate.fps > 0
                          ? "VSYNC СЦЕНЫ: \(displayRate.fps) FPS"
@@ -1248,8 +1395,9 @@ struct TVGame: View {
                 .foregroundStyle(.white)
                 .padding(6)
                 .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 6))
-                .padding(5)
-                .allowsHitTesting(false)
+                    .padding(5)
+                    .allowsHitTesting(false)
+                }
             }
         }
     }
@@ -1507,6 +1655,20 @@ struct Phone: View {
                 .disabled(!game.canCalibrate)
 
                 Button {
+                    game.startLagTest()
+                } label: {
+                    VStack(spacing: 5) {
+                        Text("ИЗМЕРИТЬ ЗАДЕРЖКУ AIRPLAY")
+                            .font(.subheadline.bold())
+                        Text("Синхронные вспышки iPhone и ТВ")
+                            .font(.caption)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 68)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+
+                Button {
                     game.begin()
                 } label: {
                     Text(game.calibrated ? "НАЧАТЬ ИГРУ" : "СНАЧАЛА КАЛИБРОВКА")
@@ -1680,6 +1842,29 @@ struct Phone: View {
         .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(red: 0.07, green: 0.09, blue: 0.12))
+        .overlay {
+            if game.lagTestActive {
+                VStack(spacing: 10) {
+                    LagFlashPanel(game: game, screenName: "IPHONE")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Button {
+                        game.stopLagTest()
+                    } label: {
+                        Text("ОСТАНОВИТЬ ТЕСТ")
+                            .font(.headline.bold())
+                            .frame(maxWidth: .infinity, minHeight: 56)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    Text("Снимай оба экрана одним видео 120/240 FPS. Задержка = разница между первыми белыми кадрами.")
+                        .font(.system(size: 11, weight: .medium))
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.white)
+                }
+                .padding(12)
+                .background(Color.black)
+            }
+        }
         .foregroundStyle(.white)
         .preferredColorScheme(.dark)
         .onAppear { game.prepareTracking() }
