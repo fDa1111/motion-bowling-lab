@@ -106,6 +106,7 @@ struct FivePointSight {
     @Published var gameLoopFPS = 0
     @Published var gameLoopTargetFPS = 120
     @Published var diagnosticMode: AimDiagnosticMode = .normal
+    @Published var diagnosticControlRevision = 0
     @Published var measuredMotionHz = 0
     @Published var measuredARHz = 0
     @Published var motionAgeMS = 0
@@ -144,7 +145,8 @@ struct FivePointSight {
     func begin() {
         guard calibrated, !playing, calibrationStep == nil else { return }
         testHorizontalOnly = false
-        if diagnosticMode == .autoSweep { diagnosticMode = .normal }
+        // Keep the chosen diagnostic mode when starting a round.
+        // Aim Lab is meant to allow live 60/120 and normal/gyro/auto comparisons.
         updateAim()
         score = 0
         round = 1
@@ -152,26 +154,38 @@ struct FivePointSight {
         restartRound()
     }
 
-    // Diagnostic controls are available only before starting a round.
+    // Direct actions remain available even during gameplay.
     func setAimDiagnosticMode(_ mode: AimDiagnosticMode) {
-        guard !playing else { return }
+        guard diagnosticMode != mode else { return }
         diagnosticMode = mode
         if mode == .gyroOnly { testHorizontalOnly = false }
         sweepStartTime = CACurrentMediaTime()
         updateAim()
-        aim = rawAim
+        if mode == .autoSweep {
+            aim = CGPoint(x: 0.12, y: 0.5)
+        } else {
+            aim = rawAim
+        }
+        diagnosticControlRevision += 1
+        UISelectionFeedbackGenerator().selectionChanged()
     }
 
     func setGameLoopTargetFPS(_ fps: Int) {
-        guard !playing else { return }
-        gameLoopTargetFPS = (fps == 60) ? 60 : 120
-        let capped = min(gameLoopTargetFPS, max(1, UIScreen.main.maximumFramesPerSecond))
-        displayLink?.preferredFrameRateRange = CAFrameRateRange(
-            minimum: Float(capped), maximum: Float(capped), preferred: Float(capped)
-        )
+        let requested = (fps == 60) ? 60 : 120
+        guard gameLoopTargetFPS != requested else { return }
+        gameLoopTargetFPS = requested
+        let capped = min(requested, max(1, UIScreen.main.maximumFramesPerSecond))
+        if let link = displayLink {
+            link.preferredFrameRateRange = CAFrameRateRange(
+                minimum: Float(capped), maximum: Float(capped), preferred: Float(capped)
+            )
+        }
         lastFrameTime = nil
         fpsSampleStart = nil
         fpsFrames = 0
+        gameLoopFPS = 0
+        diagnosticControlRevision += 1
+        UISelectionFeedbackGenerator().selectionChanged()
     }
 
     var canCalibrate: Bool {
@@ -1055,6 +1069,55 @@ struct Phone: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
+    private var liveDiagnosticControls: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 5) {
+                ForEach(AimDiagnosticMode.allCases, id: \.self) { mode in
+                    Button {
+                        game.setAimDiagnosticMode(mode)
+                    } label: {
+                        Text(mode.rawValue)
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(game.diagnosticMode == mode ? Color.black : Color.white)
+                            .frame(maxWidth: .infinity, minHeight: 42)
+                            .background(
+                                game.diagnosticMode == mode
+                                    ? Color.cyan
+                                    : Color.white.opacity(0.12),
+                                in: RoundedRectangle(cornerRadius: 9)
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            HStack(spacing: 6) {
+                ForEach([60, 120], id: \.self) { fps in
+                    Button {
+                        game.setGameLoopTargetFPS(fps)
+                    } label: {
+                        Text("\(fps) FPS")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(game.gameLoopTargetFPS == fps ? Color.black : Color.white)
+                            .frame(maxWidth: .infinity, minHeight: 42)
+                            .background(
+                                game.gameLoopTargetFPS == fps
+                                    ? Color.cyan
+                                    : Color.white.opacity(0.12),
+                                in: RoundedRectangle(cornerRadius: 9)
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            Text("Выбрано: \(game.diagnosticMode.rawValue) · \(game.gameLoopTargetFPS) FPS  |  Фактически: \(game.gameLoopFPS) FPS  |  Смен: \(game.diagnosticControlRevision)")
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.85))
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
     private var setupControls: some View {
         ScrollView {
             VStack(alignment: .trailing, spacing: 12) {
@@ -1109,23 +1172,7 @@ struct Phone: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("ЛАБОРАТОРИЯ ПЛАВНОСТИ")
                         .font(.subheadline.bold())
-                    Picker("Режим прицела", selection: Binding(
-                        get: { game.diagnosticMode },
-                        set: { game.setAimDiagnosticMode($0) }
-                    )) {
-                        ForEach(AimDiagnosticMode.allCases, id: \.self) { mode in
-                            Text(mode.rawValue).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    Picker("Частота игрового цикла", selection: Binding(
-                        get: { game.gameLoopTargetFPS },
-                        set: { game.setGameLoopTargetFPS($0) }
-                    )) {
-                        Text("60 FPS").tag(60)
-                        Text("120 FPS").tag(120)
-                    }
-                    .pickerStyle(.segmented)
+                    liveDiagnosticControls
                     Text("Core Motion: \(game.measuredMotionHz) Гц · возраст \(game.motionAgeMS) мс")
                         .font(.caption.monospacedDigit())
                     Text("ARKit: \(game.measuredARHz) Гц")
@@ -1248,7 +1295,11 @@ struct Phone: View {
             if game.calibrationStep != nil {
                 calibrationControls
             } else if game.playing {
-                HStack(spacing: 10) {
+                VStack(spacing: 10) {
+                    liveDiagnosticControls
+                        .padding(10)
+                        .background(Color.cyan.opacity(0.1), in: RoundedRectangle(cornerRadius: 14))
+                    HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 9) {
                         Image(systemName: "hand.point.right.fill")
                             .font(.title2)
@@ -1265,6 +1316,8 @@ struct Phone: View {
                     // so the thumb can fire without looking at the iPhone.
                     shotTrigger
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
