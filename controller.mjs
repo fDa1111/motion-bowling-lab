@@ -1,4 +1,5 @@
-import { estimateThrow, magnitude, normalizedAim, angleDifference, clamp, round, summarizeAxes, rotationRateVector, rotationMagnitude } from './motion-core.mjs?v=0.7';
+import { estimateThrow, magnitude, normalizedAim, angleDifference, clamp, round, summarizeAxes, rotationRateVector, rotationMagnitude } from './motion-core.mjs?v=0.8';
+import { initQrPairing } from './qr-pairing.mjs?v=0.8';
 
 const $ = id => document.getElementById(id);
 const el = {
@@ -144,7 +145,9 @@ function connect() {
     }
   });
   socket.addEventListener('error', () => {
-    if (state.ws === socket && !state.joined) joinHint('Соединение не установлено. Проверь Cloudflare Tunnel и WSS-адрес.', true);
+    if (state.ws === socket && !state.joined) {
+      joinHint('WSS-соединение не установлено. Проверь работу туннеля (Serveo/Cloudflare), корректность /ws и отсутствие страницы предупреждения Serveo.', true);
+    }
   });
   socket.addEventListener('close', () => {
     if (state.ws !== socket) return;
@@ -159,7 +162,7 @@ function connect() {
     } else {
       resetUI();
       if (!el.joinHint.textContent || el.joinHint.textContent.includes('Ожидаем'))
-        joinHint('Не удалось подключиться. Проверь адрес сервера и секрет комнаты.', true);
+        joinHint('Сервер закрыл WebSocket до подтверждения входа. Проверь URL /ws, туннель и журнал сервера.', true);
     }
   });
 }
@@ -375,6 +378,15 @@ el.token.value = query.get('token') || '';
 el.name.value = localStorage.getItem('motion-bowling-name') || 'Игрок';
 if (el.server.value && el.room.value && el.token.value) joinHint('QR-код считан. Введи имя и нажми «Подключиться».');
 el.name.addEventListener('change', () => localStorage.setItem('motion-bowling-name', el.name.value.trim().slice(0, 24)));
+initQrPairing({
+  onPair(pair) {
+    el.server.value = pair.server;
+    el.room.value = pair.room;
+    el.token.value = pair.token;
+    joinHint('QR считан внутри приложения. Поля заполнены. Теперь нажми «Подключиться к телевизору».');
+    el.connect.focus();
+  }
+});
 el.connect.addEventListener('click', connect);
 el.demo.addEventListener('click', startDemo);
 el.permission.addEventListener('click', requestSensors);
