@@ -26,14 +26,18 @@ export function estimateThrow(samples, releasedAt, gamma, centerGamma) {
     weightedSum += accel * weight;
     weightSum += weight;
     if (age <= 220) {
-      // First three controlled iPhone throws: alpha≈0 straight, -65 right, +85 left.
-      // Gamma is reserved for aim; beta largely follows the arm's forward swing.
-      // Map minus alpha to screen-positive hook; never infer it from gamma.
-      const alphaRate = s.orientationRates?.alpha;
-      if (Number.isFinite(alphaRate)) {
-        const rate = clamp(-alphaRate, -360, 360);
-        // Reduce low-frequency hand jitter around a nominal straight throw.
-        const deadzone = Math.sign(rate) * Math.max(0, Math.abs(rate) - 10);
+      // On the tested iPhone grip, native rotationRate.beta separated a real
+      // wrist twist (right +264.8, left -123.8 deg/s) from straight and
+      // right-aim-only swings (+17 and +13.3 deg/s). Keep aim on gamma.
+      // Orientation-derived -alpha is a fallback ONLY if native beta is absent.
+      const nativeBeta = s.rotation?.beta;
+      const fallbackAlpha = s.orientationRates?.alpha;
+      const useNative = Number.isFinite(nativeBeta);
+      const rate = useNative ? nativeBeta : Number.isFinite(fallbackAlpha) ? -fallbackAlpha : null;
+      if (Number.isFinite(rate)) {
+        const threshold = useNative ? 30 : 15;
+        const limited = clamp(rate, -360, 360);
+        const deadzone = Math.sign(limited) * Math.max(0, Math.abs(limited) - threshold);
         twist += deadzone * weight;
         twistWeight += weight;
       }
@@ -44,7 +48,7 @@ export function estimateThrow(samples, releasedAt, gamma, centerGamma) {
   // Smooth response: normal swings no longer hit 100% from a single spike.
   const power = recent.length ? clamp(0.04 + 0.92 * -Math.expm1(-intensity / 20), 0.04, 0.97) : 0.04;
   const angularRate = twistWeight ? twist / twistWeight : 0;
-  const spin = clamp(Math.tanh(angularRate / 170) * 0.78, -0.8, 0.8);
+  const spin = clamp(Math.tanh(angularRate / 175) * 0.78, -0.8, 0.8);
   return { power: round(power, 3), aim: normalizedAim(gamma, centerGamma), spin: round(spin, 3),
     features: { rawPeakAcceleration: round(rawPeak), weightedPeakAcceleration: round(weightedPeak),
       weightedMeanAcceleration: round(weightedMean), sampleCount: recent.length } };
