@@ -1,4 +1,4 @@
-import { estimateThrow, magnitude, normalizedAim, angleDifference, clamp, round } from './motion-core.mjs?v=0.3';
+import { estimateThrow, magnitude, normalizedAim, angleDifference, clamp, round } from './motion-core.mjs?v=0.4';
 
 const $ = id => document.getElementById(id);
 const el = {
@@ -254,7 +254,7 @@ window.addEventListener('devicemotion', event => {
   }
   if (state.holding) {
     state.samples.push({ t: now, accel: { ...state.acceleration }, rotation: { ...state.rotation },
-      orientationRate: state.orientationAngularRate });
+      orientationRate: (state.lastOrientationAt && now - state.lastOrientationAt <= 120) ? state.orientationAngularRate : null });
     if (state.samples.length > 100) state.samples.shift();
     if (now - state.lastMotionSent >= 50) {
       state.lastMotionSent = now;
