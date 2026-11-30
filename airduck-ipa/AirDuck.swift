@@ -549,7 +549,11 @@ struct FivePointSight {
                let previousTime = lastGoodARFrameTime {
                 let elapsed = frame.timestamp - previousTime
                 let singleFrameJump = simd_length(currentPosition - previous)
-                if elapsed > 0 && elapsed < 0.060 && singleFrameJump > 0.16 {
+                // At rapid gun sweeps, 10-20 cm can be real movement.
+                // Reject only displacements implausibly fast for an arm.
+                let implausibleDistance = Float(8.0 * max(elapsed, 0) + 0.06)
+                if elapsed > 0 && elapsed < 0.060
+                    && singleFrameJump > implausibleDistance {
                     let jump = currentPosition - previous
                     origin += jump
                     arReferencePosition = origin
