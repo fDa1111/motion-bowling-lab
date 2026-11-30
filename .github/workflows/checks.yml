@@ -1,0 +1,29 @@
+name: Motion Bowling checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check JavaScript syntax
+        run: |
+          node --check controller.mjs
+          node --check qr-pairing.mjs
+          node --check motion-core.mjs
+          node --check pwa.js
+          node --check sw.js
+          node --check vendor/jsQR.js
+      - name: Run sensor and QR pairing tests
+        run: node --test tests/*.test.mjs
