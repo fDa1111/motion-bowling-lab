@@ -29,6 +29,7 @@ struct Duck: Identifiable {
     @Published var positionYcm = 0
     @Published var translationSensitivity = 1.6
     @Published var horizontalSensitivity = 2.4
+    @Published var horizontalYawSensitivity = 0.75
     @Published var invertHorizontalTranslation = false
     @Published var testHorizontalOnly = false
     @Published var yawDegrees = 0.0
@@ -278,7 +279,10 @@ struct Duck: Identifiable {
 
     private func updateAim() {
         let lateralDirection = invertHorizontalTranslation ? -1.0 : 1.0
-        let yawContribution = testHorizontalOnly ? 0.0 : yawOffset * angleSensitivity
+        // A right-handed pistol grip often combines side-to-side hand motion
+        // with wrist yaw. Tune these components independently to prevent
+        // one from canceling the other.
+        let yawContribution = testHorizontalOnly ? 0.0 : yawOffset * horizontalYawSensitivity
         let x = 0.5 - yawContribution
             + Double(physicalOffset.x) * horizontalSensitivity * lateralDirection
         let y = 0.5 - pitchOffset * angleSensitivity
@@ -418,122 +422,198 @@ struct TVGame: View {
 
 struct Phone: View {
     @StateObject private var game = Game()
+    @State private var triggerHeld = false
+    @State private var showFineTuning = false
+
+    private var shotTrigger: some View {
+        RoundedRectangle(cornerRadius: 32)
+            .fill(triggerHeld ? Color(red: 0.72, green: 0.07, blue: 0.07) : .red)
+            .overlay {
+                VStack(spacing: 12) {
+                    Image(systemName: "scope")
+                        .font(.system(size: 42, weight: .bold))
+                    Text("ОГОНЬ")
+                        .font(.system(size: 32, weight: .black))
+                    Text("НАЖМИ БОЛЬШИМ ПАЛЬЦЕМ")
+                        .font(.system(size: 10, weight: .bold))
+                        .multilineTextAlignment(.center)
+                }
+                .foregroundStyle(.white)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 32))
+            .accessibilityLabel("Огонь")
+            .accessibilityHint("Выстрел при касании")
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in
+                        // Fire immediately on touch-down, before the thumb
+                        // can move the phone while depressing a normal button.
+                        guard !triggerHeld else { return }
+                        triggerHeld = true
+                        game.fire()
+                    }
+                    .onEnded { _ in
+                        triggerHeld = false
+                    }
+            )
+    }
+
+    private var setupControls: some View {
+        ScrollView {
+            VStack(alignment: .trailing, spacing: 12) {
+                Text("Держи iPhone ПРАВОЙ рукой, как пистолет. Уложи большой палец на ту часть экрана, где будет спуск. Направь телефон на центр телевизора и откалибруй в этом же хвате.")
+                    .font(.footnote)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Button {
+                    game.recenter()
+                } label: {
+                    Text("ЦЕНТРОВАТЬ ПРИЦЕЛ")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity, minHeight: 56)
+                }
+                .buttonStyle(.bordered)
+                .disabled(!game.canCalibrate)
+
+                Button {
+                    game.begin()
+                } label: {
+                    Text(game.calibrated ? "НАЧАТЬ ИГРУ" : "СНАЧАЛА КАЛИБРОВКА")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity, minHeight: 62)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!game.calibrated)
+
+                DisclosureGroup(isExpanded: $showFineTuning) {
+                    VStack(spacing: 14) {
+                        HStack {
+                            Text("Сдвиг руки вправо/влево")
+                            Spacer()
+                            Text(String(format: "%.1f", game.horizontalSensitivity))
+                        }
+                        .font(.caption)
+                        Slider(value: $game.horizontalSensitivity, in: 0.5...5.0, step: 0.1)
+                            .tint(.cyan)
+
+                        HStack {
+                            Text("Поворот запястья вправо/влево")
+                            Spacer()
+                            Text(String(format: "%.2f", game.horizontalYawSensitivity))
+                        }
+                        .font(.caption)
+                        Slider(value: $game.horizontalYawSensitivity, in: 0...1.5, step: 0.05)
+                            .tint(.cyan)
+
+                        HStack {
+                            Text("Сдвиг вверх/вниз")
+                            Spacer()
+                            Text(String(format: "%.1f", game.translationSensitivity))
+                        }
+                        .font(.caption)
+                        Slider(value: $game.translationSensitivity, in: 0.6...3.0, step: 0.1)
+                            .tint(.cyan)
+
+                        Toggle("Инверсия бокового смещения", isOn: $game.invertHorizontalTranslation)
+                            .font(.caption)
+                            .tint(.cyan)
+                        Toggle("Тест: только боковой сдвиг", isOn: $game.testHorizontalOnly)
+                            .font(.caption)
+                            .tint(.cyan)
+                        Text("Тест отключает реакцию на поворот влево-вправо; он работает только до запуска игры.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+
+                        HStack {
+                            Text("Сглаживание")
+                            Spacer()
+                            Text(String(format: "%.0f мс", game.smoothingMilliseconds))
+                        }
+                        .font(.caption)
+                        Slider(value: $game.smoothingMilliseconds, in: 0...75, step: 5)
+                            .tint(.cyan)
+
+                        if game.positionReady {
+                            Text(String(format: "ARKit: X %.1f см · Y %d см · поворот %.1f°",
+                                        game.lateralCm, game.positionYcm, game.yawDegrees))
+                                .font(.caption.monospacedDigit())
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.top, 8)
+                } label: {
+                    Text("Тонкая настройка прицела")
+                        .font(.subheadline.bold())
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+        .scrollIndicators(.hidden)
+    }
 
     var body: some View {
-        VStack(spacing: 11) {
+        VStack(spacing: 12) {
             Text("DUCK AIRPLAY")
-                .font(.system(size: 27, weight: .black))
-            Text(game.playing
-                 ? "Режим стрельбы"
-                 : "Настрой прицел перед началом игры")
-                .font(.subheadline)
+                .font(.system(size: 26, weight: .black))
+            Text(game.playing ? "РЕЖИМ ПИСТОЛЕТА · ПРАВАЯ РУКА" : "КАЛИБРОВКА ПИСТОЛЕТА")
+                .font(.caption.bold())
+                .foregroundStyle(.secondary)
 
-            // The live preview uses the same crosshair as the AirPlay scene.
-            // Tracking is already active during calibration, before any ducks fly.
+            // The live preview is shown on both iPhone and AirPlay.
             TVGame(game: game)
-                .frame(height: game.playing ? 160 : 190)
+                .frame(height: game.playing ? 128 : 155)
                 .clipShape(RoundedRectangle(cornerRadius: 16))
 
             HStack {
-                Text("Раунд: \(game.round)")
+                Text("Раунд \(game.round)")
                 Spacer()
-                Text("Очки: \(game.score)")
+                Text("Очки \(game.score)")
                 Spacer()
-                Text("Патроны: \(game.ammo)")
+                Text("Патроны \(game.ammo)")
             }
             .font(.subheadline.bold())
 
             if game.playing {
-                Spacer(minLength: 8)
-                Button { game.fire() } label: {
-                    Text("ОГОНЬ")
-                        .font(.system(size: 29, weight: .black))
-                        .frame(width: 170, height: 170)
-                        .background(.red, in: Circle())
-                        .foregroundColor(.white)
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 9) {
+                        Image(systemName: "hand.point.right.fill")
+                            .font(.title2)
+                        Text("ПРАВАЯ\nРУКА")
+                            .font(.caption.bold())
+                        Text("Целься\nна ТВ")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                    }
+                    .frame(width: 82, alignment: .leading)
+
+                    // The entire large right-side surface is a trigger,
+                    // so the thumb can fire without looking at the iPhone.
+                    shotTrigger
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                Spacer(minLength: 8)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    VStack(spacing: 9) {
-                Text(game.calibrated
-                     ? "Прицел откалиброван. Проверь движение в предварительном просмотре."
-                     : "Наведи iPhone на центр телевизора. Прицел уже движется, даже до запуска игры.")
-                    .font(.footnote)
-                    .multilineTextAlignment(.center)
-
-                Button("ЦЕНТРОВАТЬ ПРИЦЕЛ") { game.recenter() }
-                    .buttonStyle(.bordered)
-                    .disabled(!game.canCalibrate)
-
-                Button("НАЧАТЬ ИГРУ") { game.begin() }
-                    .font(.headline)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!game.calibrated)
-
-                VStack(spacing: 8) {
-                    HStack {
-                        Text("Боковое перемещение")
-                        Spacer()
-                        Text(String(format: "%.1f", game.horizontalSensitivity))
-                    }
-                    .font(.caption)
-                    Slider(value: $game.horizontalSensitivity, in: 0.5...5.0, step: 0.1)
-                        .tint(.cyan)
-
-                    HStack {
-                        Text("Перемещение вверх / вниз")
-                        Spacer()
-                        Text(String(format: "%.1f", game.translationSensitivity))
-                    }
-                    .font(.caption)
-                    Slider(value: $game.translationSensitivity, in: 0.6...3.0, step: 0.1)
-                        .tint(.cyan)
-
-                    Toggle("Инверсия бокового перемещения", isOn: $game.invertHorizontalTranslation)
-                        .font(.caption)
-                        .tint(.cyan)
-                    Toggle("Тест: только боковое смещение", isOn: $game.testHorizontalOnly)
-                        .font(.caption)
-                        .tint(.cyan)
-                    Text("В тесте повороты не двигают прицел по горизонтали.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-
-                    HStack {
-                        Text("Сглаживание прицела")
-                        Spacer()
-                        Text(String(format: "%.0f мс", game.smoothingMilliseconds))
-                    }
-                    .font(.caption)
-                    Slider(value: $game.smoothingMilliseconds, in: 0...75, step: 5)
-                        .tint(.cyan)
-                    Text("Меньше: быстрее отклик. Больше: меньше дрожание.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                    }
-                }
-                .scrollIndicators(.hidden)
+                setupControls
             }
 
             Text(game.trackingStatus)
-                .font(.footnote.bold())
+                .font(.caption.bold())
                 .foregroundColor(game.positionReady ? .green : .orange)
                 .multilineTextAlignment(.center)
-            if game.positionReady && !game.playing {
-                Text(String(format: "ARKit: X %.1f см · Y %d см · поворот %.1f°",
-                            game.lateralCm, game.positionYcm, game.yawDegrees))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
+                .frame(maxWidth: .infinity)
         }
-        .padding(16)
+        .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(red: 0.07, green: 0.09, blue: 0.12))
-        .foregroundColor(.white)
+        .foregroundStyle(.white)
         .preferredColorScheme(.dark)
         .onAppear { game.prepareTracking() }
+        .onChange(of: game.playing) { _, playing in
+            if !playing { triggerHeld = false }
+        }
         .sceneAccessory {
             ExternalNonInteractiveAccessory { TVGame(game: game) }
         }
