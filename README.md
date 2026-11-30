@@ -117,3 +117,25 @@ Another defect discovered from the user diagnostic: `motionDegPerSec` was `null`
 WebSocket protocol remains v1 with `power`, `aim`, `spin` numbers. No server-side updates necessary. PWA cache v8. Fourteen source-level automated test cases define the intended behaviour; physical validation on iPhone/Hisense is still required.
 
 Next field test: straight release, aimed right *without* twist, wrist twist right *without* changing target direction, then likewise left. This distinguishes coupling of yaw and wrist spin.
+
+
+## v0.7: measured gyroscope beta isolates wrist spin
+
+Fourth controlled diagnostic (same order as prescribed: straight, aiming right without twist, twist right, twist left):
+
+| Gesture | Native beta (deg/s) | Old v0.6 spin |
+|---|---:|---:|
+| Straight | +17.0 | −1.2% |
+| Aim right, no twist | +13.3 | +15.0% |
+| Twist right | +264.8 | +8.9% |
+| Twist left | −123.8 | −37.6% |
+
+**In this specific grip**, native `rotationRate.beta` is the best observed signal for deliberate right/left twist, while orientation-alpha-derived spin produced false positives. The v0.7 spin estimator therefore prefers native beta with a ±30°/s dead zone, falling back to inverse orientation alpha only if native beta is unavailable. No change to the acceleration-based power mapping or the gamma-based release aim. Spin convention: right positive, left negative. To confirm it works on other phones, calibrate per grip later.
+
+The experiment also reveals a separate unresolved aim problem: the *aim-right-only* gesture produced −5.8% rather than a positive offset, while *twist-right* produced +32.5% aim. We must not claim aim tracking is fixed by this update.
+
+Version 0.7 adds a **diagnostic-only** `aimAngles` block with `gammaAtGrab`, `gammaAtRelease`, `gammaChanged`, `aimAtGrab`, `aimAtRelease` so the next tester can see whether camera-relative aim changes during the swing. No room token, server URL, or identity are copied. TV/WebSocket `v:1` wire protocol is unchanged.
+
+Sixteen automated test cases cover aim, timing, movement noise, unavailable rates and the four user-labelled gestures. An independent Node.js sanity check also returned approximate v0.7 spins **0%, 0%, +68%, −38%** for the four measured native-beta averages. These are estimates from aggregate diagnostic values; actual streamed samples can produce different results. PWA offline cache is now `v9`.
+
+Recommended next test: four controlled gestures at the same hold orientation, copy diagnostics again, and then connect the working motion controller to the TV server. Sensor-only testing cannot validate game feel, frame timing, or end-to-end lag.
