@@ -23,3 +23,25 @@ button{font-family:inherit}.button{min-height:46px;border:1px solid transparent;
 .diagnostics-panel p{font-size:12px;line-height:1.55;color:#a8bcd0}
 .diagnostics-panel pre{max-height:260px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;line-height:1.5;background:#0b141e;border:1px solid #304051;border-radius:9px;padding:10px;color:#cbe5f9;-webkit-user-select:text;user-select:text}
 .diagnostics-panel button{width:100%;font-size:12px}
+
+/* QR pairing works INSIDE the installed PWA, without the system Camera redirect. */
+.qr-action-bar{display:flex;gap:9px;margin:0 0 11px}
+.qr-scan-button{width:100%;font-size:13px;min-height:52px;text-align:center;background:#21485b;border:1px solid #397993;color:#d4f7ff}
+.qr-overlay{position:fixed;inset:0;z-index:400;display:flex;align-items:center;justify-content:center;background:#060d14e8;padding:calc(10px + env(safe-area-inset-top)) 12px calc(10px + env(safe-area-inset-bottom))}
+.qr-dialog{width:min(100%,520px);max-height:94dvh;overflow:auto;overscroll-behavior:contain;background:#192434;border:1px solid #4a647a;border-radius:20px;padding:16px;box-shadow:0 26px 70px #0009}
+.qr-dialog-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.qr-dialog-head h2{margin:0;font-size:19px}
+.qr-close{min-width:42px;min-height:42px;border:1px solid #476076;border-radius:11px;background:#101b29;color:#e8f6ff;font-size:20px}
+.qr-explainer{font-size:12px;line-height:1.5;color:#afc2d5;margin:9px 0 14px}
+.qr-video-wrap{position:relative;overflow:hidden;border-radius:13px;background:#0c141b;aspect-ratio:4/3}
+.qr-video-wrap video{display:block;width:100%;height:100%;object-fit:cover;background:#0a1016}
+.qr-target{position:absolute;width:55%;aspect-ratio:1;left:22.5%;top:50%;transform:translateY(-50%);pointer-events:none;border:2px solid #b8f779;border-radius:17px;box-shadow:0 0 0 700px #0002}
+.qr-status{min-height:22px;font-size:12px;line-height:1.5;color:#c6e4f5;text-align:center;margin:12px 0}
+.qr-status.error{color:var(--error)}
+.qr-photo-button{display:block;text-align:center;border:1px solid #3f6d79;background:#1d3e4a;color:#cbf1f4;padding:12px;border-radius:11px;font-size:12px;font-weight:750;cursor:pointer}
+.qr-manual{margin-top:14px;padding-top:13px;border-top:1px solid #35475a}
+.qr-manual label{font-size:12px;color:#b0c4d8}
+.qr-manual input{display:block;width:100%;min-height:41px;margin-top:7px;border:1px solid #3f5267;background:#101724;color:#f6fbff;border-radius:10px;font-size:13px;padding:9px 12px}
+.qr-manual-actions{display:flex;gap:8px;margin-top:10px}
+.qr-manual-actions>*{flex:1;font-size:11px;padding:10px 8px}
+@media(max-height:740px){.qr-dialog{max-height:94dvh}.qr-video-wrap{max-height:34dvh}}
