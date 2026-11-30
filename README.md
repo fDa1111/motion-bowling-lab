@@ -70,3 +70,17 @@ An iPhone screen recording still showed the v0.1 sensor UI after v0.2 had been c
 If the installed PWA remains on v0.1, open `https://fda1111.github.io/motion-bowling-lab/?app_version=0.3` **in Safari**, not inside the installed icon. Verify the v0.3 marker. If the installed icon is still stale, remove that Home Screen shortcut and add the updated Safari page again. Future updates can be checked with the ↻ button. Do not force reload during an active online game.
 
 The phone/PC WebSocket message format has **not** changed.
+
+## v0.4: first real calibration pass (2026-11-30)
+
+The third screen recording confirmed the new motion display at a steady 60 Hz, direction readings up to ~83 degrees and angular velocity up to ~245 degrees/sec. However all observed final throws showed **100% power and +100% spin**, so the original throw mapping was still saturated.
+
+Changes:
+- Power is calculated from a weighted peak **and** mean acceleration with a smooth exponential curve, not a formula that reaches 100% at typical phone motion.
+- Spin primarily comes from recent **sideways wrist rotation**, estimated from orientation changes; forward-swing alpha rotation is only a reduced fallback, to avoid fake positive spin.
+- Angular rate samples are discarded if orientation telemetry goes stale.
+- Aim uses a wider 95° calibrated span to avoid clipping on ordinary hand turns.
+- Added eight regression tests for signed spin, release timing, calibration and non-saturated power.
+- Bumped versioned JS/CSS URLs and service worker cache to v6. No WebSocket protocol changes; server remains compatible with `v:1`.
+
+Calibration is approximate and still needs a **real** iPhone retest. The goal is distinguishable weak/normal/strong throws and zero spin when no twist is performed. Extreme swings can still reach the upper limit.
