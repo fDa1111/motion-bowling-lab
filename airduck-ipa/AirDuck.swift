@@ -78,7 +78,12 @@ struct FivePointSight {
 
 @MainActor final class Game: NSObject, ObservableObject, ARSessionDelegate {
     @Published var ducks: [Duck] = []
-    @Published var aim = CGPoint(x: 0.5, y: 0.5)
+    // The reticle is a native Core Animation layer by default. Updating the
+    // aim must not invalidate the entire SwiftUI television scene 120x/sec.
+    private(set) var aim = CGPoint(x: 0.5, y: 0.5)
+    @Published var swiftUIAim = CGPoint(x: 0.5, y: 0.5)
+    @Published var useNativeReticle = true
+    private var reticleViews: [WeakAimReticle] = []
     @Published var score = 0
     @Published var round = 1
     @Published var hits = 0
@@ -154,6 +159,38 @@ struct FivePointSight {
         restartRound()
     }
 
+    func setNativeReticle(_ native: Bool) {
+        guard useNativeReticle != native else { return }
+        useNativeReticle = native
+        swiftUIAim = aim
+        diagnosticControlRevision += 1
+        UISelectionFeedbackGenerator().selectionChanged()
+        pushAimToNativeViews()
+    }
+
+    func registerReticle(_ view: NativeAimReticleView) {
+        reticleViews.removeAll { $0.view == nil || $0.view === view }
+        reticleViews.append(WeakAimReticle(view))
+        view.setAim(aim, fired: fired)
+    }
+
+    private func pushAimToNativeViews() {
+        reticleViews.removeAll { $0.view == nil }
+        for reference in reticleViews {
+            reference.view?.setAim(aim, fired: fired)
+        }
+    }
+
+    private func setVisualAim(_ point: CGPoint) {
+        guard aim != point else { return }
+        aim = point
+        if useNativeReticle {
+            pushAimToNativeViews()
+        } else if swiftUIAim != point {
+            swiftUIAim = point
+        }
+    }
+
     // Direct actions remain available even during gameplay.
     func setAimDiagnosticMode(_ mode: AimDiagnosticMode) {
         guard diagnosticMode != mode else { return }
@@ -162,9 +199,9 @@ struct FivePointSight {
         sweepStartTime = CACurrentMediaTime()
         updateAim()
         if mode == .autoSweep {
-            aim = CGPoint(x: 0.12, y: 0.5)
+            setVisualAim(CGPoint(x: 0.12, y: 0.5))
         } else {
-            aim = rawAim
+            setVisualAim(rawAim)
         }
         diagnosticControlRevision += 1
         UISelectionFeedbackGenerator().selectionChanged()
@@ -278,7 +315,7 @@ struct FivePointSight {
         recentSightReadings.removeAll()
         calibrationQuality = ""
         rawAim = CGPoint(x: 0.5, y: 0.5)
-        aim = rawAim
+        setVisualAim(rawAim)
         calibrated = true
     }
 
@@ -602,6 +639,7 @@ struct FivePointSight {
         guard playing && ammo > 0 else { return }
         ammo -= 1
         fired = true
+        pushAimToNativeViews()
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         if let i = ducks.firstIndex(where: {
             abs($0.x - aim.x) < 0.08 && abs($0.y - aim.y) < 0.10
@@ -613,6 +651,7 @@ struct FivePointSight {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) { [weak self] in
             self?.fired = false
+            self?.pushAimToNativeViews()
         }
     }
 
@@ -640,7 +679,7 @@ struct FivePointSight {
         }
         defer { lastFrameTime = now }
         guard let last = lastFrameTime else {
-            aim = rawAim
+            setVisualAim(rawAim)
             return
         }
         let delta = CGFloat(min(max(now - last, 0), 1.0 / 15.0))
@@ -657,16 +696,16 @@ struct FivePointSight {
                 ? 0.12 + phase * 1.52
                 : 0.88 - (phase - 0.5) * 1.52
             let candidate = CGPoint(x: x, y: 0.5)
-            if aim != candidate { aim = candidate }
+            setVisualAim(candidate)
         } else if smoothingSeconds <= 0 {
-            if aim != rawAim { aim = rawAim }
+            setVisualAim(rawAim)
         } else {
             let weight = 1.0 - exp(-Double(delta) / smoothingSeconds)
             let smoothedAim = CGPoint(
                 x: aim.x + (rawAim.x - aim.x) * CGFloat(weight),
                 y: aim.y + (rawAim.y - aim.y) * CGFloat(weight)
             )
-            if aim != smoothedAim { aim = smoothedAim }
+            setVisualAim(smoothedAim)
         }
         tick(delta: delta)
     }
@@ -818,6 +857,85 @@ struct SceneFrameRateProbe: UIViewRepresentable {
     }
 }
 
+
+@MainActor final class WeakAimReticle {
+    weak var view: NativeAimReticleView?
+    init(_ view: NativeAimReticleView) { self.view = view }
+}
+
+// No SwiftUI state changes, implicit Core Animation motion or layout
+// recomputation during the 120 Hz aim update. The iPhone + AirPlay surfaces
+// each get their own reticle layer, driven directly from the same game loop.
+@MainActor final class NativeAimReticleView: UIView {
+    private let cross = CAShapeLayer()
+    private var normalizedAim = CGPoint(x: 0.5, y: 0.5)
+    private var lastFired = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isOpaque = false
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        clipsToBounds = true
+        let path = UIBezierPath(
+            arcCenter: CGPoint(x: 32, y: 32), radius: 20,
+            startAngle: 0, endAngle: .pi * 2, clockwise: true
+        )
+        path.move(to: CGPoint(x: 3, y: 32))
+        path.addLine(to: CGPoint(x: 61, y: 32))
+        path.move(to: CGPoint(x: 32, y: 3))
+        path.addLine(to: CGPoint(x: 32, y: 61))
+        cross.path = path.cgPath
+        cross.fillColor = UIColor.clear.cgColor
+        cross.strokeColor = UIColor.white.cgColor
+        cross.lineWidth = 3
+        cross.contentsScale = UIScreen.main.scale
+        cross.bounds = CGRect(x: 0, y: 0, width: 64, height: 64)
+        cross.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        layer.addSublayer(cross)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        updateLayerLocation()
+    }
+
+    private func updateLayerLocation() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cross.position = CGPoint(
+            x: bounds.width * normalizedAim.x,
+            y: bounds.height * normalizedAim.y
+        )
+        cross.strokeColor = (lastFired ? UIColor.systemRed : UIColor.white).cgColor
+        CATransaction.commit()
+    }
+
+    func setAim(_ aim: CGPoint, fired: Bool) {
+        normalizedAim = aim
+        lastFired = fired
+        updateLayerLocation()
+    }
+}
+
+struct NativeAimReticle: UIViewRepresentable {
+    @ObservedObject var game: Game
+
+    func makeUIView(context: Context) -> NativeAimReticleView {
+        let view = NativeAimReticleView(frame: .zero)
+        game.registerReticle(view)
+        return view
+    }
+
+    func updateUIView(_ uiView: NativeAimReticleView, context: Context) {
+        game.registerReticle(uiView)
+    }
+}
+
 struct TVGame: View {
     @ObservedObject var game: Game
     let isExternalSurface: Bool
@@ -893,15 +1011,21 @@ struct TVGame: View {
                             .position(x: geo.size.width * duck.x,
                                       y: geo.size.height * duck.y)
                     }
-                    ZStack {
-                        Circle()
-                            .stroke(game.fired ? .red : .white, lineWidth: 3)
-                            .frame(width: 41, height: 41)
-                        Rectangle().fill(.white).frame(width: 58, height: 2)
-                        Rectangle().fill(.white).frame(width: 2, height: 58)
+                    if game.useNativeReticle {
+                        NativeAimReticle(game: game)
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .allowsHitTesting(false)
+                    } else {
+                        ZStack {
+                            Circle()
+                                .stroke(game.fired ? .red : .white, lineWidth: 3)
+                                .frame(width: 41, height: 41)
+                            Rectangle().fill(.white).frame(width: 58, height: 2)
+                            Rectangle().fill(.white).frame(width: 2, height: 58)
+                        }
+                        .position(x: geo.size.width * game.swiftUIAim.x,
+                                  y: geo.size.height * game.swiftUIAim.y)
                     }
-                    .position(x: geo.size.width * game.aim.x,
-                              y: geo.size.height * game.aim.y)
 
                     VStack {
                         HStack {
@@ -1111,7 +1235,38 @@ struct Phone: View {
                     .buttonStyle(.plain)
                 }
             }
+            HStack(spacing: 6) {
+                Button {
+                    game.setNativeReticle(false)
+                } label: {
+                    Text("SwiftUI")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(game.useNativeReticle ? Color.white : Color.black)
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .background(game.useNativeReticle
+                                    ? Color.white.opacity(0.12) : Color.cyan,
+                                    in: RoundedRectangle(cornerRadius: 9))
+                }
+                .buttonStyle(.plain)
+                Button {
+                    game.setNativeReticle(true)
+                } label: {
+                    Text("Core Animation")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(game.useNativeReticle ? Color.black : Color.white)
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .background(game.useNativeReticle
+                                    ? Color.cyan : Color.white.opacity(0.12),
+                                    in: RoundedRectangle(cornerRadius: 9))
+                }
+                .buttonStyle(.plain)
+            }
             Text("Выбрано: \(game.diagnosticMode.rawValue) · \(game.gameLoopTargetFPS) FPS  |  Фактически: \(game.gameLoopFPS) FPS  |  Смен: \(game.diagnosticControlRevision)")
+            Text(game.useNativeReticle
+                 ? "Рендер: Core Animation · прямое обновление слоя"
+                 : "Рендер: SwiftUI · обновление всего представления")
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(.cyan)
                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                 .foregroundStyle(.white.opacity(0.85))
                 .frame(maxWidth: .infinity, alignment: .leading)
