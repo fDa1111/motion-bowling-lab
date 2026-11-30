@@ -1,4 +1,4 @@
-import { estimateThrow, magnitude, normalizedAim, angleDifference, clamp, round } from './motion-core.mjs?v=0.4';
+import { estimateThrow, magnitude, normalizedAim, angleDifference, clamp, round, summarizeAxes } from './motion-core.mjs?v=0.5';
 
 const $ = id => document.getElementById(id);
 const el = {
@@ -11,7 +11,8 @@ const el = {
   hold: $('holdButton'), holdLabel: $('holdLabel'), turn: $('turnInfo'),
   simulate: $('simulateButton'), disconnect: $('disconnectButton'),
   powerResult: $('powerResult'), aimResult: $('aimResult'), spinResult: $('spinResult'),
-  throwCount: $('throwCount'), resultHint: $('resultHint')
+  throwCount: $('throwCount'), resultHint: $('resultHint'),
+  diagnostics: $('diagnosticsOutput'), copyDiagnostics: $('copyDiagnostics')
 };
 
 const state = {
@@ -19,6 +20,7 @@ const state = {
   yourTurn: true, room: '', name: '', seq: 0, throws: 0, permission: 'unknown',
   orientation: { alpha: null, beta: null, gamma: null }, centerGamma: 0,
   lastOrientationAt: 0, orientationAngularRate: 0,
+  orientationRates: { alpha: 0, beta: 0, gamma: 0 }, diagnosticsHistory: [],
   acceleration: { x: 0, y: 0, z: 0 }, rotation: { alpha: 0, beta: 0, gamma: 0 },
   sensorEvents: 0, sensorClock: performance.now(), sensorHz: 0, hasSensorData: false,
   holding: false, activePointer: null, samples: [], lastMotionSent: 0, lastRender: 0
@@ -116,7 +118,7 @@ function connect() {
         state.joined = true; state.mode = 'online';
         state.playerId = String(data.playerId); state.playerNumber = data.playerNumber ?? null;
         state.yourTurn = typeof data.yourTurn === 'boolean' ? data.yourTurn : true;
-        state.throws = 0;
+        state.throws = 0; state.diagnosticsHistory = []; renderDiagnostics();
         setBadge('На связи', 'good');
         enterController();
         note(state.permission === 'granted' ? 'Разрешение получено. Двигай телефон и смотри показания.' : 'Разреши доступ к движению, чтобы считывать бросок.', state.permission === 'granted' ? 'good' : '');
@@ -164,6 +166,7 @@ function connect() {
 function startDemo() {
   state.mode = 'demo'; state.name = el.name.value.trim().slice(0, 24) || 'Игрок';
   state.room = 'DEMO'; state.throws = 0; state.yourTurn = true;
+  state.diagnosticsHistory = []; renderDiagnostics();
   state.playerId = 'demo-player'; state.joined = true;
   setBadge('Демо-режим', 'warn');
   enterController();
@@ -220,25 +223,29 @@ function sensorVector(v) {
 }
 window.addEventListener('deviceorientation', event => {
   const now = performance.now();
-  const previous = state.orientation.gamma;
   const previousAt = state.lastOrientationAt;
+  const old = { ...state.orientation };
+  const dt = now - previousAt;
+  let hasAny = false;
   for (const axis of ['alpha', 'beta', 'gamma']) {
-    if (typeof event[axis] === 'number' && Number.isFinite(event[axis])) state.orientation[axis] = event[axis];
+    const value = event[axis];
+    if (!Number.isFinite(value)) continue;
+    hasAny = true;
+    state.orientation[axis] = value;
+    if (previousAt > 0 && Number.isFinite(old[axis]) && dt >= 8 && dt <= 160) {
+      const rate = clamp(angleDifference(value, old[axis]) * 1000 / dt, -360, 360);
+      state.orientationRates[axis] = round(state.orientationRates[axis] * 0.4 + rate * 0.6, 2);
+    } else if (dt > 160) {
+      state.orientationRates[axis] = 0;
+    }
   }
-  const current = state.orientation.gamma;
-  if (Number.isFinite(current)) {
+  if (hasAny) {
     state.hasSensorData = true;
     clearTimeout(noteTimer);
-    if (previousAt && Number.isFinite(previous)) {
-      const dt = now - previousAt;
-      if (dt >= 8 && dt <= 160) {
-        const delta = angleDifference(current, previous);
-        const rate = clamp(delta * 1000 / dt, -360, 360);
-        state.orientationAngularRate = round(state.orientationAngularRate * 0.4 + rate * 0.6, 2);
-      } else if (dt > 160) state.orientationAngularRate = 0;
-    }
     state.lastOrientationAt = now;
   }
+  // Keep the existing gameplay spin estimator unchanged in v0.5.
+  state.orientationAngularRate = state.orientationRates.gamma;
   renderSensor();
 });
 window.addEventListener('devicemotion', event => {
@@ -254,7 +261,8 @@ window.addEventListener('devicemotion', event => {
   }
   if (state.holding) {
     state.samples.push({ t: now, accel: { ...state.acceleration }, rotation: { ...state.rotation },
-      orientationRate: (state.lastOrientationAt && now - state.lastOrientationAt <= 120) ? state.orientationAngularRate : null });
+      orientationRate: (state.lastOrientationAt && now - state.lastOrientationAt <= 120) ? state.orientationAngularRate : null,
+      orientationRates: (state.lastOrientationAt && now - state.lastOrientationAt <= 120) ? { ...state.orientationRates } : null });
     if (state.samples.length > 100) state.samples.shift();
     if (now - state.lastMotionSent >= 50) {
       state.lastMotionSent = now;
@@ -298,8 +306,9 @@ function stopHold(event) {
   state.activePointer = null;
   el.hold.classList.remove('holding');
   el.holdLabel.textContent = 'ЗАЖМИ ШАР';
-  const result = estimateThrow(state.samples, performance.now(), state.orientation.gamma, state.centerGamma);
-  emitThrow(result, false);
+  const releasedAt = performance.now();
+  const result = estimateThrow(state.samples, releasedAt, state.orientation.gamma, state.centerGamma);
+  emitThrow(result, false, summarizeAxes(state.samples, releasedAt));
 }
 function cancelHold(reason = '') {
   if (!state.holding) return;
@@ -311,8 +320,22 @@ function cancelHold(reason = '') {
   send({ type: 'cancel', seq: ++state.seq, t: Date.now() });
   if (reason) el.resultHint.textContent = `Бросок отменён: ${reason}.`;
 }
-function emitThrow(result, simulated) {
+function renderDiagnostics() {
+  el.diagnostics.textContent = state.diagnosticsHistory.length
+    ? JSON.stringify({ version: '0.5', description: 'Signed degrees/sec in last 300ms before release; no room credentials',
+      throws: state.diagnosticsHistory }, null, 2)
+    : 'Пока нет записанных бросков. Выполни три броска для сравнения осей.';
+}
+function emitThrow(result, simulated, axisDiagnostics = null) {
   state.throws++;
+  state.diagnosticsHistory.push({
+    throw: state.throws, simulated,
+    power: result.power, aim: result.aim, spin: result.spin,
+    axes: axisDiagnostics ?? { simulated: true },
+    sampleCount: result.features?.sampleCount ?? 0
+  });
+  if (state.diagnosticsHistory.length > 6) state.diagnosticsHistory.shift();
+  renderDiagnostics();
   el.throwCount.textContent = `№ ${state.throws}`;
   el.powerResult.textContent = `${Math.round(result.power * 100)}%`;
   el.aimResult.textContent = `${result.aim > 0 ? '+' : ''}${Math.round(result.aim * 100)}%`;
@@ -341,6 +364,14 @@ el.permission.addEventListener('click', requestSensors);
 el.recenter.addEventListener('click', recenter);
 el.disconnect.addEventListener('click', disconnect);
 el.simulate.addEventListener('click', simulateThrow);
+el.copyDiagnostics.addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(el.diagnostics.textContent);
+    el.copyDiagnostics.textContent = 'Скопировано ✓';
+  } catch {
+    el.copyDiagnostics.textContent = 'Не удалось скопировать · выдели данные вручную';
+  }
+});
 el.hold.addEventListener('pointerdown', startHold);
 el.hold.addEventListener('pointerup', stopHold);
 el.hold.addEventListener('pointercancel', () => cancelHold('Жест прерван'));
