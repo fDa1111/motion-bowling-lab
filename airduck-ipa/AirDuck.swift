@@ -153,10 +153,10 @@ private struct AngularRatePredictor {
             return (yaw, pitch, 0)
         }
 
-        // Bound the horizon to 40ms, and reduce it on abrupt changes /
-        // unreliable velocity measurements. Avoid the ~80ms AirPlay estimate:
-        // that latency has not been measured on the actual receiver.
-        let horizon = min(0.040, (extraMs + min(age, 0.015) * 1000) / 1000)
+        // Experimental custom mode permits up to 60ms, with estimate
+        // quality and abrupt-motion gating. The measured ~136ms includes
+        // camera exposure and must NOT be used as a prediction horizon.
+        let horizon = min(0.060, (extraMs + min(age, 0.015) * 1000) / 1000)
                       * estimate.quality
         return (
             yaw + estimate.yawRate * horizon,
@@ -250,6 +250,9 @@ struct FivePointSight {
     @Published var gameLoopTargetFPS = 120
     @Published var diagnosticMode: AimDiagnosticMode = .normal
     @Published var responseProfile: AimResponseProfile = .sharp
+    @Published private(set) var customAimEnabled = false
+    @Published private(set) var customAimGain = 1.0
+    @Published private(set) var customLeadMS = 0.0
     @Published var diagnosticControlRevision = 0
     @Published var measuredMotionHz = 0
     @Published var measuredARHz = 0
@@ -647,11 +650,29 @@ struct FivePointSight {
     }
 
     func setResponseProfile(_ profile: AimResponseProfile) {
-        guard responseProfile != profile else { return }
+        if responseProfile == profile && !customAimEnabled { return }
+        customAimEnabled = false
         responseProfile = profile
         diagnosticControlRevision += 1
         UISelectionFeedbackGenerator().selectionChanged()
         updateAim()
+    }
+
+    // These two dimensions are intentionally independent: v1.5 had
+    // confounded gain and prediction in each preset, so no improvement
+    // could be attributed reliably to one or the other.
+    func setCustomGain(_ gain: Double) {
+        customAimGain = min(1.5, max(1, gain))
+        customAimEnabled = true
+        diagnosticControlRevision += 1
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    func setCustomLead(_ ms: Double) {
+        customLeadMS = min(60, max(0, ms))
+        customAimEnabled = true
+        diagnosticControlRevision += 1
+        UISelectionFeedbackGenerator().selectionChanged()
     }
 
     func setNativeReticle(_ native: Bool) {
@@ -1139,14 +1160,16 @@ struct FivePointSight {
     }
 
     private func responsiveAim(at now: CFTimeInterval) -> CGPoint {
-        guard responseProfile != .baseline else { return rawAim }
+        let leadMilliseconds = customAimEnabled ? customLeadMS : responseProfile.leadMs
+        let gain = customAimEnabled ? customAimGain : responseProfile.gain
+        if leadMilliseconds <= 0 && gain == 1 { return rawAim }
         let lead = responseEstimator.predictedAngles(
             yaw: yawOffset, pitch: pitchOffset,
-            now: now, extraMs: responseProfile.leadMs
+            now: now, extraMs: leadMilliseconds
         )
         return projectAim(
             rawSightVector(yaw: lead.0, pitch: lead.1),
-            gain: responseProfile.gain
+            gain: gain
         )
     }
 
@@ -1872,7 +1895,7 @@ struct Phone: View {
                 }
                 .buttonStyle(.plain)
             }
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 6) {
                 Text("ОТКЛИК ПРИЦЕЛА")
                     .font(.system(size: 12, weight: .bold))
                 HStack(spacing: 5) {
@@ -1882,10 +1905,10 @@ struct Phone: View {
                         } label: {
                             Text(profile.rawValue)
                                 .font(.system(size: 12, weight: .bold))
-                                .foregroundStyle(game.responseProfile == profile ? Color.black : Color.white)
+                                .foregroundStyle(!game.customAimEnabled && game.responseProfile == profile ? Color.black : Color.white)
                                 .frame(maxWidth: .infinity, minHeight: 40)
                                 .background(
-                                    game.responseProfile == profile
+                                    !game.customAimEnabled && game.responseProfile == profile
                                         ? Color.cyan
                                         : Color.white.opacity(0.12),
                                     in: RoundedRectangle(cornerRadius: 8)
@@ -1894,10 +1917,58 @@ struct Phone: View {
                         .buttonStyle(.plain)
                     }
                 }
-                Text(String(format: "Резкость %.2fx · прогноз %.0f мс",
-                            game.responseProfile.gain, game.responseProfile.leadMs))
+                Text("ЭКСПЕРИМЕНТ: отдельная чувствительность и прогноз")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.yellow)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("Чувствительность")
+                    .font(.system(size: 11, weight: .bold))
+                HStack(spacing: 5) {
+                    ForEach([1.0, 1.12, 1.30, 1.50], id: \.self) { gain in
+                        Button {
+                            game.setCustomGain(gain)
+                        } label: {
+                            Text(String(format: "%.2f×", gain))
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(game.customAimEnabled && game.customAimGain == gain ? Color.black : Color.white)
+                                .frame(maxWidth: .infinity, minHeight: 37)
+                                .background(
+                                    game.customAimEnabled && game.customAimGain == gain ? Color.cyan : Color.white.opacity(0.12),
+                                    in: RoundedRectangle(cornerRadius: 7)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                Text("Упреждение, мс")
+                    .font(.system(size: 11, weight: .bold))
+                HStack(spacing: 4) {
+                    ForEach([0.0, 15.0, 30.0, 45.0, 60.0], id: \.self) { ms in
+                        Button {
+                            game.setCustomLead(ms)
+                        } label: {
+                            Text(String(format: "%.0f", ms))
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(game.customAimEnabled && game.customLeadMS == ms ? Color.black : Color.white)
+                                .frame(maxWidth: .infinity, minHeight: 37)
+                                .background(
+                                    game.customAimEnabled && game.customLeadMS == ms ? Color.cyan : Color.white.opacity(0.12),
+                                    in: RoundedRectangle(cornerRadius: 7)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                Text(game.customAimEnabled
+                     ? String(format: "Эксперимент: %.2f× · до %.0f мс", game.customAimGain, game.customLeadMS)
+                     : String(format: "Пресет: %.2f× · до %.0f мс",
+                              game.responseProfile.gain, game.responseProfile.leadMs))
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundStyle(.cyan)
+                Text("136 мс — измерение с камерой, а НЕ заданный прогноз. Упреждение уменьшается при неуверенной скорости и выключается при покое.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.7))
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Text("Выбрано: \(game.diagnosticMode.rawValue) · \(game.gameLoopTargetFPS) FPS  |  Фактически: \(game.gameLoopFPS) FPS  |  Смен: \(game.diagnosticControlRevision)")
             Text(game.useNativeReticle
