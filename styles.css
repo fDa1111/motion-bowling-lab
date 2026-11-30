@@ -17,3 +17,9 @@ button{font-family:inherit}.button{min-height:46px;border:1px solid transparent;
 [hidden]{display:none!important}@media(max-width:350px){.shell{padding-inline:11px}.panel{padding:13px}.controls-row{flex-direction:column}.hero h1{font-size:31px}.status{font-size:9px}}@media(prefers-reduced-motion:reduce){*,*:before,*:after{transition:none!important;animation:none!important}}
 
 .top-actions{display:flex;align-items:center;gap:7px;flex-shrink:0}.update-action{font-size:22px;line-height:1;display:grid;place-items:center;border:1px solid var(--edge);border-radius:10px;background:#182537;color:var(--cyan);width:34px;height:34px;cursor:pointer;touch-action:manipulation}.update-action:active{transform:scale(.95)}.update-action:disabled{opacity:.5}
+
+.diagnostics-panel{margin-top:14px;padding:14px;border:1px solid #364a5d;background:#101c2b;border-radius:14px;color:#d4e3f2}
+.diagnostics-panel summary{cursor:pointer;font-size:12px;font-weight:800;letter-spacing:.3px;color:var(--cyan)}
+.diagnostics-panel p{font-size:12px;line-height:1.55;color:#a8bcd0}
+.diagnostics-panel pre{max-height:260px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;line-height:1.5;background:#0b141e;border:1px solid #304051;border-radius:9px;padding:10px;color:#cbe5f9;-webkit-user-select:text;user-select:text}
+.diagnostics-panel button{width:100%;font-size:12px}
