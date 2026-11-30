@@ -12,14 +12,14 @@
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="apple-touch-icon" sizes="192x192" href="./icon-192.png">
   <link rel="icon" href="./icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="./styles.css?v=0.5">
-  <script type="module" src="./controller.mjs?v=0.5"></script>
-  <script defer src="./pwa.js?v=0.5"></script>
+  <link rel="stylesheet" href="./styles.css?v=0.6">
+  <script type="module" src="./controller.mjs?v=0.6"></script>
+  <script defer src="./pwa.js?v=0.6"></script>
 </head>
 <body>
   <div class="shell">
     <header class="topbar">
-      <div class="brand"><span class="brand-mark" aria-hidden="true">●</span><span>MOTION<span class="brand-accent">BOWLING</span><small>LAB · CONTROLLER V0.5</small></span></div>
+      <div class="brand"><span class="brand-mark" aria-hidden="true">●</span><span>MOTION<span class="brand-accent">BOWLING</span><small>LAB · CONTROLLER V0.6</small></span></div>
       <div class="top-actions"><button id="updateAppButton" class="update-action" type="button" aria-label="Проверить обновления" title="Проверить обновления">↻</button><span id="connectionBadge" class="status"><i></i><span>Не подключён</span></span></div>
     </header>
 
@@ -77,7 +77,7 @@
         </section>
         <details class="diagnostics-panel">
           <summary>Диагностика поворота кисти · 3 оси</summary>
-          <p>Выполни три броска: прямо, с поворотом вправо и с поворотом влево. После этого скопируй результаты. Значения показывают средние скорости поворота каждой оси за последние 300 мс до отпускания шара.</p>
+          <p>Выполни три броска: прямо, с поворотом вправо и с поворотом влево. Теперь Gamma управляет направлением, а Alpha отвечает за закручивание. После этого скопируй результаты. Значения показывают средние скорости поворота каждой оси за последние 300 мс до отпускания шара.</p>
           <pre id="diagnosticsOutput">Пока нет записанных бросков.</pre>
           <button id="copyDiagnostics" type="button" class="button secondary">Скопировать диагностику</button>
           <p class="hint">Секрет комнаты, адрес сервера и имя игрока в диагностику не включаются.</p>
