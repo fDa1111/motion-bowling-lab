@@ -1,4 +1,4 @@
-import { estimateThrow, magnitude, normalizedAim, angleDifference, clamp, round, summarizeAxes, rotationRateVector, rotationMagnitude } from './motion-core.mjs?v=0.6';
+import { estimateThrow, magnitude, normalizedAim, angleDifference, clamp, round, summarizeAxes, rotationRateVector, rotationMagnitude } from './motion-core.mjs?v=0.7';
 
 const $ = id => document.getElementById(id);
 const el = {
@@ -23,7 +23,7 @@ const state = {
   orientationRates: { alpha: 0, beta: 0, gamma: 0 }, diagnosticsHistory: [],
   acceleration: { x: 0, y: 0, z: 0 }, rotation: { alpha: null, beta: null, gamma: null },
   sensorEvents: 0, sensorClock: performance.now(), sensorHz: 0, hasSensorData: false,
-  holding: false, activePointer: null, samples: [], lastMotionSent: 0, lastRender: 0
+  holding: false, activePointer: null, holdStartOrientation: null, samples: [], lastMotionSent: 0, lastRender: 0
 };
 let handshakeTimer;
 let noteTimer;
@@ -294,6 +294,10 @@ function startHold(event) {
   state.activePointer = event.pointerId;
   state.samples = [];
   state.lastMotionSent = 0;
+  state.holdStartOrientation = {
+    gamma: Number.isFinite(state.orientation.gamma) ? state.orientation.gamma : null,
+    centerGamma: state.centerGamma
+  };
   el.hold.classList.add('holding');
   el.holdLabel.textContent = 'ДЕРЖИ · ЗАМАХ';
   try { el.hold.setPointerCapture(event.pointerId); } catch {}
@@ -308,13 +312,25 @@ function stopHold(event) {
   el.holdLabel.textContent = 'ЗАЖМИ ШАР';
   const releasedAt = performance.now();
   const result = estimateThrow(state.samples, releasedAt, state.orientation.gamma, state.centerGamma);
-  emitThrow(result, false, summarizeAxes(state.samples, releasedAt));
+  const grabGamma = state.holdStartOrientation?.gamma;
+  const releaseGamma = state.orientation.gamma;
+  const angles = {
+    gammaAtGrab: Number.isFinite(grabGamma) ? round(grabGamma, 1) : null,
+    gammaAtRelease: Number.isFinite(releaseGamma) ? round(releaseGamma, 1) : null,
+    gammaChanged: Number.isFinite(grabGamma) && Number.isFinite(releaseGamma)
+      ? round(angleDifference(releaseGamma, grabGamma), 1) : null,
+    aimAtGrab: normalizedAim(grabGamma, state.centerGamma),
+    aimAtRelease: result.aim
+  };
+  emitThrow(result, false, summarizeAxes(state.samples, releasedAt), angles);
+  state.holdStartOrientation = null;
 }
 function cancelHold(reason = '') {
   if (!state.holding) return;
   state.holding = false;
   state.activePointer = null;
   state.samples = [];
+  state.holdStartOrientation = null;
   el.hold.classList.remove('holding');
   el.holdLabel.textContent = 'ЗАЖМИ ШАР';
   send({ type: 'cancel', seq: ++state.seq, t: Date.now() });
@@ -322,16 +338,17 @@ function cancelHold(reason = '') {
 }
 function renderDiagnostics() {
   el.diagnostics.textContent = state.diagnosticsHistory.length
-    ? JSON.stringify({ version: '0.6', description: 'Signed degrees/sec over last 300ms; gamma aim, inverse alpha spin; no room credentials',
+    ? JSON.stringify({ version: '0.7', description: 'Native gyro beta spin; gamma aim at grab/release; signed rates over last 300ms; no room credentials',
       throws: state.diagnosticsHistory }, null, 2)
     : 'Пока нет записанных бросков. Выполни три броска для сравнения осей.';
 }
-function emitThrow(result, simulated, axisDiagnostics = null) {
+function emitThrow(result, simulated, axisDiagnostics = null, aimAngles = null) {
   state.throws++;
   state.diagnosticsHistory.push({
     throw: state.throws, simulated,
     power: result.power, aim: result.aim, spin: result.spin,
     axes: axisDiagnostics ?? { simulated: true },
+    aimAngles,
     sampleCount: result.features?.sampleCount ?? 0
   });
   if (state.diagnosticsHistory.length > 6) state.diagnosticsHistory.shift();
