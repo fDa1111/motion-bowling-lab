@@ -12,6 +12,63 @@ struct Duck: Identifiable {
     var vx: CGFloat
 }
 
+
+struct SightSample {
+    let at: CFTimeInterval
+    let raw: SIMD2<Double>
+}
+
+// Calibrates the player's subjective physical sight line to TV coordinates.
+// The four outer points determine scale, skew and rotation; the center
+// anchors the transform. No hardcoded room distance or television size.
+struct FivePointSight {
+    let center: SIMD2<Double>
+    let right: SIMD2<Double>
+    let down: SIMD2<Double>
+    let determinant: Double
+
+    func project(_ reading: SIMD2<Double>) -> CGPoint {
+        let delta = reading - center
+        let rightUnits = (delta.x * down.y - delta.y * down.x) / determinant
+        let downUnits = (right.x * delta.y - right.y * delta.x) / determinant
+        return CGPoint(x: 0.5 + rightUnits * 0.36,
+                       y: 0.5 + downUnits * 0.36)
+    }
+
+    static func fit(_ input: [SIMD2<Double>]) -> (model: FivePointSight, maxError: Double)? {
+        guard input.count == 5 else { return nil }
+        // Ordered: center, upper-left, upper-right, lower-left, lower-right.
+        let right = (input[2] + input[4] - input[1] - input[3]) / 4.0
+        let down  = (input[3] + input[4] - input[1] - input[2]) / 4.0
+        let lengthRight = simd_length(right)
+        let lengthDown = simd_length(down)
+        let det = right.x * down.y - right.y * down.x
+        guard lengthRight > 0.025, lengthDown > 0.025,
+              det.isFinite,
+              abs(det) / (lengthRight * lengthDown) > 0.18 else {
+            return nil
+        }
+        let model = FivePointSight(center: input[0], right: right,
+                                   down: down, determinant: det)
+        let targets: [CGPoint] = [
+            CGPoint(x: 0.5, y: 0.5),
+            CGPoint(x: 0.14, y: 0.14),
+            CGPoint(x: 0.86, y: 0.14),
+            CGPoint(x: 0.14, y: 0.86),
+            CGPoint(x: 0.86, y: 0.86)
+        ]
+        var maxError = 0.0
+        for i in 0..<5 {
+            let predicted = model.project(input[i])
+            let dx = Double(predicted.x - targets[i].x)
+            let dy = Double(predicted.y - targets[i].y)
+            maxError = max(maxError, hypot(dx, dy))
+        }
+        guard maxError.isFinite else { return nil }
+        return (model, maxError)
+    }
+}
+
 @MainActor final class Game: NSObject, ObservableObject, ARSessionDelegate {
     @Published var ducks: [Duck] = []
     @Published var aim = CGPoint(x: 0.5, y: 0.5)
@@ -21,6 +78,9 @@ struct Duck: Identifiable {
     @Published var ammo = 3
     @Published var playing = false
     @Published var calibrated = false
+    @Published var calibrationStep: Int? = nil
+    @Published var calibrationMessage = "Пяти-точечная калибровка под правую руку"
+    @Published var calibrationQuality = ""
     @Published var smoothingMilliseconds: Double = 24
     @Published var fired = false
     @Published var trackingStatus = "6DoF готов к запуску"
@@ -51,10 +111,13 @@ struct Duck: Identifiable {
     private var smoothedLateralMeters: Double?
     private var previousARFrameTime: TimeInterval?
     private var rawAim = CGPoint(x: 0.5, y: 0.5)
+    private var fivePointSight: FivePointSight?
+    private var sightReadings: [SIMD2<Double>] = []
+    private var recentSightReadings: [SightSample] = []
     private let angleSensitivity = 0.75
 
     func begin() {
-        guard calibrated, !playing else { return }
+        guard calibrated, !playing, calibrationStep == nil else { return }
         testHorizontalOnly = false
         updateAim()
         score = 0
@@ -131,10 +194,138 @@ struct Duck: Identifiable {
             setPositionReference(frame.camera.transform)
         }
         updateAim()
-        // Snap immediately to the exact reference at calibration time.
+        // Quick centering is a fallback and invalidates an older 5-point map.
+        fivePointSight = nil
+        sightReadings.removeAll()
+        recentSightReadings.removeAll()
+        calibrationQuality = ""
         rawAim = CGPoint(x: 0.5, y: 0.5)
         aim = rawAim
         calibrated = true
+    }
+
+    var calibrationPointName: String {
+        let names = ["ЦЕНТР", "ЛЕВЫЙ ВЕРХ", "ПРАВЫЙ ВЕРХ", "ЛЕВЫЙ НИЗ", "ПРАВЫЙ НИЗ"]
+        guard let step = calibrationStep, step >= 0, step < names.count else { return "" }
+        return names[step]
+    }
+
+    var calibrationPoint: CGPoint? {
+        let points = [
+            CGPoint(x: 0.5, y: 0.5),
+            CGPoint(x: 0.14, y: 0.14),
+            CGPoint(x: 0.86, y: 0.14),
+            CGPoint(x: 0.14, y: 0.86),
+            CGPoint(x: 0.86, y: 0.86)
+        ]
+        guard let step = calibrationStep, step >= 0, step < points.count else { return nil }
+        return points[step]
+    }
+
+    func startFivePointCalibration() {
+        guard !playing, canCalibrate else {
+            calibrationMessage = "Нет данных датчиков. Дождись 6DoF или разреши камеру."
+            return
+        }
+        calibrated = false
+        fivePointSight = nil
+        calibrationQuality = ""
+        sightReadings.removeAll()
+        recentSightReadings.removeAll()
+        calibrationStep = 0
+        calibrationMessage = "Направь iPhone ВИЗУАЛЬНО на центр ТВ и коснись спуска большим пальцем."
+    }
+
+    func cancelFivePointCalibration() {
+        guard !playing else { return }
+        calibrationStep = nil
+        sightReadings.removeAll()
+        recentSightReadings.removeAll()
+        calibrationMessage = "Калибровка отменена. Можно начать заново."
+    }
+
+    private func rawSightVector() -> SIMD2<Double> {
+        let side = invertHorizontalTranslation ? -1.0 : 1.0
+        return SIMD2<Double>(
+            -yawOffset * horizontalYawSensitivity
+                + Double(physicalOffset.x) * horizontalSensitivity * side,
+            -pitchOffset * angleSensitivity
+                - Double(physicalOffset.y) * translationSensitivity
+        )
+    }
+
+    // Called from the display-link, not the button callback. This lets
+    // the thumb press be ignored as a source of accidental phone rotation.
+    private func accumulateSightReading(at now: CFTimeInterval) {
+        guard calibrationStep != nil else { return }
+        recentSightReadings.append(SightSample(at: now, raw: rawSightVector()))
+        recentSightReadings.removeAll { now - $0.at > 0.8 }
+    }
+
+    func captureCalibrationPoint() {
+        guard let step = calibrationStep, !playing else { return }
+        guard canCalibrate else {
+            calibrationMessage = "Отслеживание недоступно. Необходимо нормальное положение ARKit."
+            return
+        }
+        if step == 0 {
+            recenter()
+            calibrated = false
+            fivePointSight = nil
+            sightReadings = [SIMD2<Double>(0, 0)]
+            recentSightReadings.removeAll()
+            calibrationStep = 1
+            calibrationMessage = "Центр записан. Наведи телефон на ЛЕВЫЙ ВЕРХ экрана, не глядя на прицел."
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            return
+        }
+
+        // Average 100–420 ms before the press, excluding the last 80 ms.
+        // The average, plus a stability gate, prevents thumb-induced aim shift.
+        let now = CACurrentMediaTime()
+        let samples = recentSightReadings.filter {
+            let age = now - $0.at
+            return age >= 0.08 && age <= 0.43
+        }
+        guard samples.count >= 8 else {
+            calibrationMessage = "Подержи телефон неподвижно на точке хотя бы полсекунды."
+            return
+        }
+        let mean = samples.reduce(SIMD2<Double>(repeating: 0)) { $0 + $1.raw }
+                    / Double(samples.count)
+        let maxDeviation = samples.map { simd_length($0.raw - mean) }.max() ?? 0
+        guard maxDeviation < 0.055 else {
+            calibrationMessage = "Телефон ещё движется. Наведи визуально, удержи и нажми."
+            return
+        }
+        sightReadings.append(mean)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        if step < 4 {
+            calibrationStep = step + 1
+            recentSightReadings.removeAll()
+            calibrationMessage = "Точка \(step + 1) из 5 записана. Наведи визуально на следующую."
+            return
+        }
+        guard let fit = FivePointSight.fit(sightReadings) else {
+            calibrationStep = 0
+            sightReadings.removeAll()
+            calibrationMessage = "Точки получились почти на одной линии. Повтори калибровку, не меняя хват."
+            return
+        }
+        guard fit.maxError <= 0.19 else {
+            calibrationStep = 0
+            sightReadings.removeAll()
+            calibrationMessage = "Измерения не согласуются (ошибка \(Int((fit.maxError * 100).rounded()))%). Повтори, удерживая один хват."
+            return
+        }
+        fivePointSight = fit.model
+        calibrationQuality = String(format: "5 точек · максимальное отклонение %.0f%% экрана", fit.maxError * 100)
+        calibrationStep = nil
+        calibrated = true
+        recentSightReadings.removeAll()
+        calibrationMessage = "Готово. Проверь движения по экрану перед игрой."
+        updateAim()
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
     }
 
     private func startPositionTracking() {
@@ -278,18 +469,19 @@ struct Duck: Identifiable {
     }
 
     private func updateAim() {
-        let lateralDirection = invertHorizontalTranslation ? -1.0 : 1.0
-        // A right-handed pistol grip often combines side-to-side hand motion
-        // with wrist yaw. Tune these components independently to prevent
-        // one from canceling the other.
-        let yawContribution = testHorizontalOnly ? 0.0 : yawOffset * horizontalYawSensitivity
-        let x = 0.5 - yawContribution
-            + Double(physicalOffset.x) * horizontalSensitivity * lateralDirection
-        let y = 0.5 - pitchOffset * angleSensitivity
-            - Double(physicalOffset.y) * translationSensitivity
+        let reading = rawSightVector()
+        let projected: CGPoint
+        if let sight = fivePointSight {
+            projected = sight.project(reading)
+        } else if testHorizontalOnly {
+            projected = CGPoint(x: 0.5 + Double(physicalOffset.x) * horizontalSensitivity,
+                                y: 0.5 + reading.y)
+        } else {
+            projected = CGPoint(x: 0.5 + reading.x, y: 0.5 + reading.y)
+        }
         rawAim = CGPoint(
-            x: min(0.98, max(0.02, x)),
-            y: min(0.94, max(0.06, y))
+            x: min(0.98, max(0.02, projected.x)),
+            y: min(0.94, max(0.06, projected.y))
         )
     }
 
@@ -320,6 +512,7 @@ struct Duck: Identifiable {
     }
 
     @objc private func onDisplayFrame(_ displayLink: CADisplayLink) {
+        accumulateSightReading(at: CACurrentMediaTime())
         let now = displayLink.targetTimestamp
         defer { lastFrameTime = now }
         guard let last = lastFrameTime else {
