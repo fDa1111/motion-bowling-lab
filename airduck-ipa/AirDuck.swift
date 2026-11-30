@@ -70,7 +70,7 @@ private struct AngularPrediction {
 private struct AngularRatePredictor {
     private var history: [MotionAngleSample] = []
     private var previousWrappedYaw: Double?
-    private var continuousYaw = 0
+    private var continuousYaw = 0.0
     private(set) var prediction: AngularPrediction?
 
     mutating func reset() {
