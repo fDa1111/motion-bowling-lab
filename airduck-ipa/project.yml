@@ -1,0 +1,20 @@
+name: AirDuck
+options:
+  bundleIdPrefix: com.fda1111
+targets:
+  AirDuck:
+    type: application
+    platform: iOS
+    deploymentTarget: "27.0"
+    sources:
+      - path: AirDuck.swift
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: "Duck AirPlay"
+        INFOPLIST_KEY_NSMotionUsageDescription: "Движение iPhone используется для прицеливания."
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
+        CODE_SIGNING_ALLOWED: "NO"
+        PRODUCT_BUNDLE_IDENTIFIER: "com.fda1111.duckairplay"
