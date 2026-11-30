@@ -12,14 +12,15 @@
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="apple-touch-icon" sizes="192x192" href="./icon-192.png">
   <link rel="icon" href="./icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="./styles.css?v=0.7">
-  <script type="module" src="./controller.mjs?v=0.7"></script>
-  <script defer src="./pwa.js?v=0.7"></script>
+  <link rel="stylesheet" href="./styles.css?v=0.8">
+  <script defer src="./vendor/jsQR.js"></script>
+  <script type="module" src="./controller.mjs?v=0.8"></script>
+  <script defer src="./pwa.js?v=0.8"></script>
 </head>
 <body>
   <div class="shell">
     <header class="topbar">
-      <div class="brand"><span class="brand-mark" aria-hidden="true">●</span><span>MOTION<span class="brand-accent">BOWLING</span><small>LAB · CONTROLLER V0.7</small></span></div>
+      <div class="brand"><span class="brand-mark" aria-hidden="true">●</span><span>MOTION<span class="brand-accent">BOWLING</span><small>LAB · CONTROLLER V0.8</small></span></div>
       <div class="top-actions"><button id="updateAppButton" class="update-action" type="button" aria-label="Проверить обновления" title="Проверить обновления">↻</button><span id="connectionBadge" class="status"><i></i><span>Не подключён</span></span></div>
     </header>
 
@@ -40,6 +41,10 @@
             <label>Ключ входа<input id="tokenInput" type="text" spellcheck="false" autocapitalize="off" placeholder="Из QR-кода"></label>
           </div>
         </div>
+        <div class="qr-action-bar">
+          <button id="scanQrButton" type="button" class="button secondary qr-scan-button">▣ &nbsp; Сканировать QR внутри приложения</button>
+        </div>
+        <p class="hint">Обычная камера iPhone открывает Safari. Здесь QR считывается прямо в PWA, а поля подключения заполняются автоматически.</p>
         <button id="connectButton" class="button primary" type="button"><span>Подключиться к телевизору</span><span aria-hidden="true">↗</span></button>
         <button id="demoButton" class="text-button" type="button">Проверить контроллер без телевизора →</button>
         <p class="hint" id="joinHint" role="status"></p>
@@ -86,6 +91,23 @@
       <p class="footer">Прототип контроллера · Данные датчиков передаются только серверу выбранной комнаты</p>
       <p class="footer" id="pwaStatus" aria-live="polite"></p>
     </main>
+  </div>
+  <div id="qrOverlay" class="qr-overlay" role="dialog" aria-modal="true" aria-labelledby="qrTitle" hidden>
+    <div class="qr-dialog">
+      <div class="qr-dialog-head"><h2 id="qrTitle">Подключение по QR</h2><button id="closeQrButton" type="button" class="qr-close" aria-label="Закрыть сканер">✕</button></div>
+      <p class="qr-explainer">Наведите камеру на QR-код на телевизоре. Сканер останется внутри Motion Bowling.</p>
+      <div class="qr-video-wrap"><video id="qrVideo" autoplay muted playsinline webkit-playsinline></video><div class="qr-target" aria-hidden="true"></div></div>
+      <p id="qrScanStatus" class="qr-status" role="status">Ожидание камеры…</p>
+      <label class="qr-photo-button">Выбрать скриншот или фото QR<input id="qrFileInput" type="file" accept="image/*" hidden></label>
+      <div class="qr-manual">
+        <label for="qrLinkInput">Или вставь ссылку из QR-кода</label>
+        <input id="qrLinkInput" type="text" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="https://fda1111.github.io/motion-bowling-lab/?server=…">
+        <div class="qr-manual-actions">
+          <button id="qrPasteClipboard" class="button subdued" type="button">Вставить из буфера</button>
+          <button id="qrApplyLink" class="button secondary" type="button">Применить</button>
+        </div>
+      </div>
+    </div>
   </div>
 </body>
 </html>
