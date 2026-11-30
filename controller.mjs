@@ -319,7 +319,7 @@ function stopHold(event) {
     gammaAtRelease: Number.isFinite(releaseGamma) ? round(releaseGamma, 1) : null,
     gammaChanged: Number.isFinite(grabGamma) && Number.isFinite(releaseGamma)
       ? round(angleDifference(releaseGamma, grabGamma), 1) : null,
-    aimAtGrab: normalizedAim(grabGamma, state.centerGamma),
+    aimAtGrab: Number.isFinite(grabGamma) ? normalizedAim(grabGamma, state.centerGamma) : null,
     aimAtRelease: result.aim
   };
   emitThrow(result, false, summarizeAxes(state.samples, releasedAt), angles);
