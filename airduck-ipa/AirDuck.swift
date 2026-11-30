@@ -9,7 +9,7 @@ struct Duck: Identifiable {
     var vx: CGFloat
 }
 
-@MainActor final class Game: ObservableObject {
+@MainActor final class Game: NSObject, ObservableObject {
     @Published var ducks: [Duck] = []
     @Published var aim = CGPoint(x: 0.5, y: 0.5)
     @Published var score = 0
@@ -19,7 +19,8 @@ struct Duck: Identifiable {
     @Published var playing = false
     @Published var fired = false
     private var generated = 0
-    private var timer: Timer?
+    private var displayLink: CADisplayLink?
+    private var lastFrameTime: CFTimeInterval?
     private let motion = CMMotionManager()
     private var centerYaw: Double?
     private var centerPitch: Double?
@@ -27,12 +28,18 @@ struct Duck: Identifiable {
 
     func begin() {
         score = 0; round = 1; restartRound()
-        guard timer == nil else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0/30.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tick() }
-        }
+        guard displayLink == nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(onDisplayFrame(_:)))
+        let maximumFPS = min(120, max(60, UIScreen.main.maximumFramesPerSecond))
+        link.preferredFrameRateRange = CAFrameRateRange(
+            minimum: Float(min(60, maximumFPS)),
+            maximum: Float(maximumFPS),
+            preferred: Float(maximumFPS)
+        )
+        link.add(to: .main, forMode: .common)
+        displayLink = link
         if motion.isDeviceMotionAvailable {
-            motion.deviceMotionUpdateInterval = 1.0 / 50.0
+            motion.deviceMotionUpdateInterval = 1.0 / 120.0
             motion.startDeviceMotionUpdates(to: .main) { [weak self] m, _ in
                 guard let self, let m else { return }
                 if self.centerYaw == nil { self.centerYaw = m.attitude.yaw; self.centerPitch = m.attitude.pitch }
@@ -61,9 +68,16 @@ struct Duck: Identifiable {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) { [weak self] in self?.fired = false }
     }
-    private func tick() {
+    @objc private func onDisplayFrame(_ displayLink: CADisplayLink) {
+        let now = displayLink.targetTimestamp
+        defer { lastFrameTime = now }
+        guard let last = lastFrameTime else { return }
+        let delta = CGFloat(min(max(now - last, 0), 1.0 / 15.0))
+        tick(delta: delta)
+    }
+    private func tick(delta: CGFloat) {
         guard playing else { return }
-        for i in ducks.indices { ducks[i].x += ducks[i].vx / 30.0 }
+        for i in ducks.indices { ducks[i].x += ducks[i].vx * delta }
         ducks.removeAll { $0.x < -0.13 || $0.x > 1.13 }
         if ducks.isEmpty {
             if generated >= 10 {
