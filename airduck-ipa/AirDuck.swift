@@ -20,6 +20,8 @@ struct Duck: Identifiable {
     @Published var hits = 0
     @Published var ammo = 3
     @Published var playing = false
+    @Published var calibrated = false
+    @Published var smoothingMilliseconds: Double = 24
     @Published var fired = false
     @Published var trackingStatus = "6DoF готов к запуску"
     @Published var positionReady = false
@@ -40,12 +42,25 @@ struct Duck: Identifiable {
     private var arReferencePosition: simd_float3?
     private var arReferenceRight: simd_float3?
     private var physicalOffset = CGPoint.zero
+    private var rawAim = CGPoint(x: 0.5, y: 0.5)
     private let angleSensitivity = 0.75
 
     func begin() {
+        guard calibrated, !playing else { return }
         score = 0
         round = 1
         restartRound()
+    }
+
+    var canCalibrate: Bool {
+        guard motion.deviceMotion != nil else { return false }
+        if positionReady { return true }
+        if !ARWorldTrackingConfiguration.isSupported { return true }
+        let authorization = AVCaptureDevice.authorizationStatus(for: .video)
+        return authorization == .denied || authorization == .restricted
+    }
+
+    func prepareTracking() {
         if displayLink == nil {
             let link = CADisplayLink(target: self, selector: #selector(onDisplayFrame(_:)))
             let maximumFPS = min(120, max(60, UIScreen.main.maximumFramesPerSecond))
@@ -82,6 +97,7 @@ struct Duck: Identifiable {
     // Both the gyroscope reference and the 3D position reference are reset
     // together, so the TV crosshair returns to the screen center.
     func recenter() {
+        guard !playing, canCalibrate else { return }
         if let sample = motion.deviceMotion {
             centerYaw = sample.attitude.yaw
             centerPitch = sample.attitude.pitch
@@ -98,6 +114,10 @@ struct Duck: Identifiable {
             setPositionReference(frame.camera.transform)
         }
         updateAim()
+        // Snap immediately to the exact reference at calibration time.
+        rawAim = CGPoint(x: 0.5, y: 0.5)
+        aim = rawAim
+        calibrated = true
     }
 
     private func startPositionTracking() {
@@ -228,7 +248,7 @@ struct Duck: Identifiable {
             + Double(physicalOffset.x) * translationSensitivity
         let y = 0.5 - pitchOffset * angleSensitivity
             - Double(physicalOffset.y) * translationSensitivity
-        aim = CGPoint(
+        rawAim = CGPoint(
             x: min(0.98, max(0.02, x)),
             y: min(0.94, max(0.06, y))
         )
@@ -263,8 +283,21 @@ struct Duck: Identifiable {
     @objc private func onDisplayFrame(_ displayLink: CADisplayLink) {
         let now = displayLink.targetTimestamp
         defer { lastFrameTime = now }
-        guard let last = lastFrameTime else { return }
+        guard let last = lastFrameTime else {
+            aim = rawAim
+            return
+        }
         let delta = CGFloat(min(max(now - last, 0), 1.0 / 15.0))
+        // Frame-rate-independent low-pass filter. Zero is immediate;
+        // positive values smooth micro-jitter at the cost of slight latency.
+        let smoothingSeconds = smoothingMilliseconds / 1000.0
+        let weight = smoothingSeconds <= 0
+            ? 1.0
+            : 1.0 - exp(-Double(delta) / smoothingSeconds)
+        aim = CGPoint(
+            x: aim.x + (rawAim.x - aim.x) * CGFloat(weight),
+            y: aim.y + (rawAim.y - aim.y) * CGFloat(weight)
+        )
         tick(delta: delta)
     }
 
@@ -336,7 +369,11 @@ struct TVGame: View {
                     }.font(.system(size: 22, weight: .black, design: .monospaced)).foregroundColor(.white).shadow(radius: 3)
                     Spacer()
                     if !game.playing {
-                        Text("НАЖМИ ИГРАТЬ НА IPHONE").font(.system(size: 34, weight: .black)).foregroundStyle(.white).padding(20).background(.black.opacity(0.65))
+                        Text(game.calibrated ? "ГОТОВО · НАЧНИ ИГРУ НА iPHONE" : "НАСТРОЙ ПРИЦЕЛ НА iPHONE")
+                            .font(.system(size: 22, weight: .black))
+                            .foregroundStyle(.white)
+                            .padding(12)
+                            .background(.black.opacity(0.65))
                     }
                 }.padding(24)
             }.clipped()
@@ -346,14 +383,22 @@ struct TVGame: View {
 
 struct Phone: View {
     @StateObject private var game = Game()
+
     var body: some View {
-        VStack(spacing: 10) {
-            Text("DUCK AIRPLAY").font(.system(size: 27, weight: .black))
-            Text("Игра на ТВ · iPhone как пистолет")
+        VStack(spacing: 11) {
+            Text("DUCK AIRPLAY")
+                .font(.system(size: 27, weight: .black))
+            Text(game.playing
+                 ? "Режим стрельбы"
+                 : "Настрой прицел перед началом игры")
                 .font(.subheadline)
+
+            // The live preview uses the same crosshair as the AirPlay scene.
+            // Tracking is already active during calibration, before any ducks fly.
             TVGame(game: game)
-                .frame(height: 140)
+                .frame(height: game.playing ? 160 : 190)
                 .clipShape(RoundedRectangle(cornerRadius: 16))
+
             HStack {
                 Text("Раунд: \(game.round)")
                 Spacer()
@@ -362,47 +407,73 @@ struct Phone: View {
                 Text("Патроны: \(game.ammo)")
             }
             .font(.subheadline.bold())
-            Button("НАЧАТЬ ИГРУ") { game.begin() }
-                .font(.headline)
-                .buttonStyle(.borderedProminent)
-            Button { game.fire() } label: {
-                Text("ОГОНЬ")
-                    .font(.system(size: 27, weight: .black))
-                    .frame(width: 145, height: 145)
-                    .background(.red, in: Circle())
-                    .foregroundColor(.white)
+
+            if game.playing {
+                Spacer(minLength: 8)
+                Button { game.fire() } label: {
+                    Text("ОГОНЬ")
+                        .font(.system(size: 29, weight: .black))
+                        .frame(width: 170, height: 170)
+                        .background(.red, in: Circle())
+                        .foregroundColor(.white)
+                }
+                Spacer(minLength: 8)
+            } else {
+                Text(game.calibrated
+                     ? "Прицел откалиброван. Проверь движение в предварительном просмотре."
+                     : "Наведи iPhone на центр телевизора. Прицел уже движется, даже до запуска игры.")
+                    .font(.footnote)
+                    .multilineTextAlignment(.center)
+
+                Button("ЦЕНТРОВАТЬ ПРИЦЕЛ") { game.recenter() }
+                    .buttonStyle(.bordered)
+                    .disabled(!game.canCalibrate)
+
+                Button("НАЧАТЬ ИГРУ") { game.begin() }
+                    .font(.headline)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!game.calibrated)
+
+                VStack(spacing: 8) {
+                    HStack {
+                        Text("Чувствительность перемещения")
+                        Spacer()
+                        Text(String(format: "%.1f", game.translationSensitivity))
+                    }
+                    .font(.caption)
+                    Slider(value: $game.translationSensitivity, in: 0.6...3.0, step: 0.1)
+                        .tint(.cyan)
+
+                    HStack {
+                        Text("Сглаживание прицела")
+                        Spacer()
+                        Text(String(format: "%.0f мс", game.smoothingMilliseconds))
+                    }
+                    .font(.caption)
+                    Slider(value: $game.smoothingMilliseconds, in: 0...75, step: 5)
+                        .tint(.cyan)
+                    Text("Меньше: быстрее отклик. Больше: меньше дрожание.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
-            .disabled(!game.playing)
-            Button("ЦЕНТРОВАТЬ ПРИЦЕЛ") { game.recenter() }
-                .buttonStyle(.bordered)
+
             Text(game.trackingStatus)
                 .font(.footnote.bold())
                 .foregroundColor(game.positionReady ? .green : .orange)
                 .multilineTextAlignment(.center)
-            if game.positionReady {
+            if game.positionReady && !game.playing {
                 Text("Смещение: вправо \(game.positionXcm) см · вверх \(game.positionYcm) см")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-            HStack {
-                Text("Чувствительность перемещения")
-                    .font(.caption)
-                Spacer()
-                Text(String(format: "%.1f", game.translationSensitivity))
-                    .font(.caption.monospacedDigit())
-            }
-            Slider(value: $game.translationSensitivity, in: 0.6...3.0, step: 0.1)
-                .tint(.cyan)
-            Text("Разреши камеру. Наведи телефон на центр ТВ и нажми калибровку. Можно двигать его вверх, вниз, влево и вправо без наклона.")
-                .font(.caption)
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.secondary)
         }
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(red: 0.07, green: 0.09, blue: 0.12))
         .foregroundColor(.white)
         .preferredColorScheme(.dark)
+        .onAppear { game.prepareTracking() }
         .sceneAccessory {
             ExternalNonInteractiveAccessory { TVGame(game: game) }
         }
