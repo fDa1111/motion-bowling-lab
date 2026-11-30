@@ -253,6 +253,20 @@ struct FivePointSight {
     private var lagTestStartTime: CFTimeInterval = 0
     private var lagTestBright = false
     private var lagFlashViews: [WeakLagFlash] = []
+    @Published private(set) var lagCameraBrightness = 0.0
+    @Published private(set) var lagCameraDarkness = 0.0
+    @Published private(set) var lagCameraSampleCount = 0
+    @Published private(set) var lagCameraMedianMS = 0.0
+    @Published private(set) var lagCameraRangeMS = ""
+    @Published private(set) var lagCameraMessage = "Направь заднюю камеру iPhone на центр телевизора"
+    private var lagCameraBaseline: Double?
+    private var lagCameraLastBright = 0.0
+    private var lagCameraLastUpdateAt: CFTimeInterval = 0
+    private var lagCameraPendingPulse: Int?
+    private var lagCameraCommandAt: CFTimeInterval = 0
+    private var lagCameraOffAt: CFTimeInterval = 0
+    private var lagCameraValidDelays: [Double] = []
+    private var lagCameraObservedFrames = 0
 
     private var generated = 0
     private var displayLink: CADisplayLink?
@@ -303,7 +317,21 @@ struct FivePointSight {
         lagTestPulseIndex = 0
         lagTestBright = false
         // Allow both native views to appear before the first flash.
-        lagTestStartTime = CACurrentMediaTime() + 3
+        lagTestStartTime = CACurrentMediaTime() + 4
+        lagCameraBaseline = nil
+        lagCameraLastBright = 0
+        lagCameraLastUpdateAt = 0
+        lagCameraPendingPulse = nil
+        lagCameraCommandAt = 0
+        lagCameraOffAt = 0
+        lagCameraValidDelays.removeAll()
+        lagCameraObservedFrames = 0
+        lagCameraSampleCount = 0
+        lagCameraMedianMS = 0
+        lagCameraRangeMS = ""
+        lagCameraBrightness = 0
+        lagCameraDarkness = 0
+        lagCameraMessage = "Наведи ЗАДНЮЮ камеру на центр ТВ, держи iPhone неподвижно"
         lagTestActive = true
         sendLagFlashToViews()
     }
@@ -313,6 +341,7 @@ struct FivePointSight {
         lagTestActive = false
         lagTestPulseIndex = 0
         lagTestBright = false
+        lagCameraPendingPulse = nil
         sendLagFlashToViews()
         lagFlashViews.removeAll()
     }
@@ -348,7 +377,107 @@ struct FivePointSight {
         }
         if newBright != lagTestBright {
             lagTestBright = newBright
+            if newBright {
+                lagCameraPendingPulse = newPulse
+                lagCameraCommandAt = time
+            } else {
+                lagCameraOffAt = time
+                lagCameraPendingPulse = nil
+            }
             sendLagFlashToViews()
+        }
+    }
+
+    // Read only the camera's Y/luma plane. A sparse central ROI avoids the
+    // cost of decoding/painting a camera preview. Camera frame timestamps are
+    // sensor timestamps, not AirPlay or TV timestamps.
+    private func centerCameraLuminance(_ pixelBuffer: CVPixelBuffer) -> Double? {
+        guard CVPixelBufferGetPlaneCount(pixelBuffer) >= 1 else { return nil }
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else { return nil }
+        let width = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+        let height = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+        let rowBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+        guard width > 128 && height > 128 && rowBytes >= width else { return nil }
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+        var sum = 0
+        var count = 0
+        // Center 40% of sensor image. Aim rear camera at the large white TV patch.
+        let dx = max(1, width / 36)
+        let dy = max(1, height / 36)
+        for y in stride(from: height * 3 / 10, to: height * 7 / 10, by: dy) {
+            for x in stride(from: width * 3 / 10, to: width * 7 / 10, by: dx) {
+                sum += Int(ptr[y * rowBytes + x])
+                count += 1
+            }
+        }
+        return count > 0 ? Double(sum) / Double(count) : nil
+    }
+
+    private func sampleLagCamera(_ frame: ARFrame, arrival: CFTimeInterval) {
+        guard lagTestActive, let brightness = centerCameraLuminance(frame.capturedImage) else { return }
+        lagCameraObservedFrames += 1
+        let frameTime: CFTimeInterval =
+            abs(arrival - frame.timestamp) < 5 ? frame.timestamp : arrival
+
+        // Refresh baseline only after the TV has had time to return to black.
+        let safelyDark = !lagTestBright &&
+            (lagCameraOffAt == 0 || arrival - lagCameraOffAt > 0.35)
+        if safelyDark {
+            if let dark = lagCameraBaseline {
+                lagCameraBaseline = dark * 0.94 + brightness * 0.06
+            } else {
+                lagCameraBaseline = brightness
+            }
+        }
+        let dark = lagCameraBaseline ?? brightness
+        let contrast = brightness - dark
+        let threshold = max(18, min(44, dark * 0.24))
+
+        if let pulse = lagCameraPendingPulse, pulse > 0,
+           frameTime >= lagCameraCommandAt,
+           frameTime - lagCameraCommandAt < 0.60,
+           contrast >= threshold {
+            let measured = (frameTime - lagCameraCommandAt) * 1000
+            lagCameraPendingPulse = nil
+            // Drop false positives and extreme outliers. This value includes
+            // camera sensor timing and is NOT a direct TV input-lag rating.
+            if measured >= 0 && measured <= 600 {
+                lagCameraValidDelays.append(measured)
+                if lagCameraValidDelays.count > 24 {
+                    lagCameraValidDelays.removeFirst()
+                }
+                let sorted = lagCameraValidDelays.sorted()
+                let n = sorted.count
+                let middle = n % 2 == 1
+                    ? sorted[n / 2]
+                    : (sorted[n / 2 - 1] + sorted[n / 2]) / 2
+                lagCameraSampleCount = n
+                lagCameraMedianMS = middle
+                lagCameraRangeMS = String(format: "%.0f–%.0f", sorted.first ?? 0, sorted.last ?? 0)
+                lagCameraMessage = n >= 8
+                    ? "Готово: результат приблизительный, пришли скриншот"
+                    : "Вспышка обнаружена, собираю измерения"
+            }
+        }
+
+        lagCameraLastBright = brightness
+        if arrival - lagCameraLastUpdateAt >= 0.25 {
+            lagCameraLastUpdateAt = arrival
+            lagCameraBrightness = brightness
+            lagCameraDarkness = dark
+            if lagCameraSampleCount == 0 {
+                if lagTestPulseIndex >= 4 {
+                    lagCameraMessage = "Нет импульсов! Наведи заднюю камеру прямо на ТВ, приблизься"
+                } else if lagCameraObservedFrames < 10 {
+                    lagCameraMessage = "Получаю кадры ARKit, камера запускается"
+                } else if lagTestPulseIndex == 0 {
+                    lagCameraMessage = "Камера активна. Начало вспышек после отсчёта"
+                } else {
+                    lagCameraMessage = "Камера активна, ищу первый белый импульс"
+                }
+            }
         }
     }
 
@@ -722,6 +851,10 @@ struct FivePointSight {
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         let arrival = CACurrentMediaTime()
+        if lagTestActive {
+            sampleLagCamera(frame, arrival: arrival)
+            return
+        }
         if let start = arWindowStart {
             arWindowCount += 1
             let elapsed = arrival - start
@@ -1845,8 +1978,41 @@ struct Phone: View {
         .overlay {
             if game.lagTestActive {
                 VStack(spacing: 10) {
+                    Text("АВТОИЗМЕРЕНИЕ КАМЕРОЙ IPHONE")
+                        .font(.system(size: 16, weight: .black, design: .monospaced))
+                        .foregroundStyle(.yellow)
+                        .minimumScaleFactor(0.8)
+                        .lineLimit(1)
+                    Text("Держи ЗАДНЮЮ камеру направленной на центр телевизора. Никаких других устройств не нужно.")
+                        .font(.footnote)
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.white)
                     LagFlashPanel(game: game, screenName: "IPHONE")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .frame(maxWidth: .infinity, maxHeight: 145)
+                    VStack(spacing: 5) {
+                        Text("Найдено импульсов: \(game.lagCameraSampleCount)")
+                            .font(.headline.bold())
+                        Text(game.lagCameraSampleCount > 0
+                             ? String(format: "ЗАДЕРЖКА ≈ %.0f мс", game.lagCameraMedianMS)
+                             : "ЗАДЕРЖКА: НЕТ ДАННЫХ")
+                            .font(.system(size: 28, weight: .black, design: .monospaced))
+                            .foregroundStyle(game.lagCameraSampleCount > 0 ? .green : .orange)
+                            .minimumScaleFactor(0.7)
+                            .lineLimit(1)
+                        if game.lagCameraSampleCount > 1 {
+                            Text("Разброс: \(game.lagCameraRangeMS) мс")
+                                .font(.caption.monospacedDigit())
+                        }
+                        Text(String(format: "Камера: %.0f · фон: %.0f (яркость 0–255)",
+                                    game.lagCameraBrightness, game.lagCameraDarkness))
+                            .font(.caption.monospacedDigit())
+                        Text(game.lagCameraMessage)
+                            .font(.footnote.bold())
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(.cyan)
+                    }
+                    .frame(maxWidth: .infinity)
+                    Spacer(minLength: 0)
                     Button {
                         game.stopLagTest()
                     } label: {
@@ -1856,7 +2022,7 @@ struct Phone: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
-                    Text("Снимай оба экрана одним видео 120/240 FPS. Задержка = разница между первыми белыми кадрами.")
+                    Text("Показано время от команды приложения до обнаружения света камерой. Включает погрешность камеры и не равно задержке движения руки.")
                         .font(.system(size: 11, weight: .medium))
                         .multilineTextAlignment(.center)
                         .foregroundStyle(.white)
