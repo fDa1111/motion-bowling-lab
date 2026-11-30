@@ -118,11 +118,15 @@ export function initQrPairing({ onPair }) {
       video.muted = true;
       video.playsInline = true;
       await video.play();
-      if ('BarcodeDetector' in window) {
+      const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+      // WebKit BarcodeDetector is behind a flag / inconsistent on iOS.
+      // Prefer our bundled jsQR there; Chromium can use native detection.
+      if (!isIOS && 'BarcodeDetector' in window) {
         try {
           const supported = await BarcodeDetector.getSupportedFormats();
           if (supported.includes('qr_code')) nativeDetector = new BarcodeDetector({ formats: ['qr_code'] });
-        } catch { /* jsQR is the reliable iOS fallback. */ }
+        } catch { /* Fall back to bundled jsQR. */ }
       }
       if (!nativeDetector && typeof window.jsQR !== 'function') {
         setStatus('Не загружен декодер QR. Проверь интернет и обнови PWA.', true);
