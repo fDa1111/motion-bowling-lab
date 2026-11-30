@@ -18,6 +18,16 @@ struct SightSample {
     let raw: SIMD2<Double>
 }
 
+// A TV flash is accepted only when the camera observes BOTH a rising
+// and a falling edge, each sustained over >= 2 consecutive camera frames.
+// We reject pulses with implausible width or inconsistent ON/OFF latency.
+private struct VerifiedFlash {
+    let pulse: Int
+    let onDelayMS: Double
+    let offDelayMS: Double
+    var latencyMS: Double { (onDelayMS + offDelayMS) / 2 }
+}
+
 // Diagnostic modes deliberately preserve the existing aiming implementation.
 enum AimDiagnosticMode: String, CaseIterable {
     case normal = "Обычный"
@@ -258,6 +268,12 @@ struct FivePointSight {
     @Published private(set) var lagCameraSampleCount = 0
     @Published private(set) var lagCameraMedianMS = 0.0
     @Published private(set) var lagCameraRangeMS = ""
+    @Published private(set) var lagCameraIQRMS = ""
+    @Published private(set) var lagCameraOnMedianMS = 0.0
+    @Published private(set) var lagCameraOffMedianMS = 0.0
+    @Published private(set) var lagCameraRejected = 0
+    @Published private(set) var lagCameraQuality = "СОБИРАЮ ДАННЫЕ"
+    @Published private(set) var lagCameraRecentPulses = ""
     @Published private(set) var lagCameraMessage = "Направь заднюю камеру iPhone на центр телевизора"
     private var lagCameraBaseline: Double?
     private var lagCameraLastBright = 0.0
@@ -266,7 +282,16 @@ struct FivePointSight {
     private var lagCameraCommandAt: CFTimeInterval = 0
     private var lagCameraOffAt: CFTimeInterval = 0
     private var lagCameraValidDelays: [Double] = []
+    private var lagCameraVerified: [VerifiedFlash] = []
     private var lagCameraObservedFrames = 0
+    private var lagCameraPulseId: Int?
+    private var lagCameraRiseAt: CFTimeInterval?
+    private var lagCameraRiseFirstAt: CFTimeInterval?
+    private var lagCameraFallFirstAt: CFTimeInterval?
+    private var lagCameraBrightFrames = 0
+    private var lagCameraDarkFrames = 0
+    private var lagCameraPeakLuminance = 0.0
+    private var lagCameraPreviousFrameTime: CFTimeInterval?
 
     private var generated = 0
     private var displayLink: CADisplayLink?
@@ -325,6 +350,21 @@ struct FivePointSight {
         lagCameraCommandAt = 0
         lagCameraOffAt = 0
         lagCameraValidDelays.removeAll()
+        lagCameraVerified.removeAll()
+        lagCameraPulseId = nil
+        lagCameraRiseAt = nil
+        lagCameraRiseFirstAt = nil
+        lagCameraFallFirstAt = nil
+        lagCameraBrightFrames = 0
+        lagCameraDarkFrames = 0
+        lagCameraPeakLuminance = 0
+        lagCameraPreviousFrameTime = nil
+        lagCameraRejected = 0
+        lagCameraOnMedianMS = 0
+        lagCameraOffMedianMS = 0
+        lagCameraIQRMS = ""
+        lagCameraRecentPulses = ""
+        lagCameraQuality = "СОБИРАЮ ДАННЫЕ"
         lagCameraObservedFrames = 0
         lagCameraSampleCount = 0
         lagCameraMedianMS = 0
@@ -342,6 +382,7 @@ struct FivePointSight {
         lagTestPulseIndex = 0
         lagTestBright = false
         lagCameraPendingPulse = nil
+        lagCameraPulseId = nil
         sendLagFlashToViews()
         lagFlashViews.removeAll()
     }
@@ -378,11 +419,23 @@ struct FivePointSight {
         if newBright != lagTestBright {
             lagTestBright = newBright
             if newBright {
+                if lagCameraPulseId != nil {
+                    lagCameraRejected += 1
+                }
                 lagCameraPendingPulse = newPulse
+                lagCameraPulseId = newPulse
                 lagCameraCommandAt = time
+                lagCameraOffAt = 0
+                lagCameraRiseAt = nil
+                lagCameraRiseFirstAt = nil
+                lagCameraFallFirstAt = nil
+                lagCameraBrightFrames = 0
+                lagCameraDarkFrames = 0
+                lagCameraPeakLuminance = 0
             } else {
                 lagCameraOffAt = time
-                lagCameraPendingPulse = nil
+                // Keep the pulse pending until the white->black camera edge.
+                // Clearing it here caused one-frame false positives in v1.7.
             }
             sendLagFlashToViews()
         }
@@ -415,15 +468,114 @@ struct FivePointSight {
         return count > 0 ? Double(sum) / Double(count) : nil
     }
 
+    private func percentile(_ values: [Double], _ fraction: Double) -> Double {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        let index = max(0, min(Double(sorted.count - 1), Double(sorted.count - 1) * fraction))
+        let low = Int(floor(index))
+        let high = Int(ceil(index))
+        return sorted[low] * (1 - (index - Double(low)))
+             + sorted[high] * (index - Double(low))
+    }
+
+    private func registerVerifiedFlash(_ flash: VerifiedFlash) {
+        lagCameraVerified.append(flash)
+        if lagCameraVerified.count > 32 {
+            lagCameraVerified.removeFirst()
+        }
+        let vals = lagCameraVerified.map(\.latencyMS)
+        lagCameraValidDelays = vals
+        lagCameraSampleCount = vals.count
+        lagCameraMedianMS = percentile(vals, 0.5)
+        let p25 = percentile(vals, 0.25), p75 = percentile(vals, 0.75)
+        lagCameraIQRMS = String(format: "%.0f–%.0f", p25, p75)
+        lagCameraRangeMS = String(
+            format: "%.0f–%.0f", vals.min() ?? 0, vals.max() ?? 0
+        )
+        lagCameraOnMedianMS = percentile(lagCameraVerified.map(\.onDelayMS), 0.5)
+        lagCameraOffMedianMS = percentile(lagCameraVerified.map(\.offDelayMS), 0.5)
+        let iqr = p75 - p25
+        if vals.count < 8 {
+            lagCameraQuality = "МАЛО ДАННЫХ"
+            lagCameraMessage = "Есть полные импульсы. Набери хотя бы 8–12."
+        } else if iqr <= 20 && lagCameraRejected <= max(3, vals.count / 3) {
+            lagCameraQuality = "СТАБИЛЬНО"
+            lagCameraMessage = "Измерение относительно команды, не абсолютный input lag"
+        } else if iqr <= 38 {
+            lagCameraQuality = "СРЕДНИЙ РАЗБРОС"
+            lagCameraMessage = "Есть вариации задержки, смотри диапазон 25–75%"
+        } else {
+            lagCameraQuality = "НЕСТАБИЛЬНО"
+            lagCameraMessage = "Сильный разброс. Удерживай камеру и повтори."
+        }
+        lagCameraRecentPulses = lagCameraVerified.suffix(6)
+            .map { "#\($0.pulse) \(Int($0.latencyMS.rounded()))" }
+            .joined(separator: " · ")
+    }
+
+    private func finishCameraPulse(with fallTime: CFTimeInterval) {
+        defer {
+            lagCameraPulseId = nil
+            lagCameraPendingPulse = nil
+            lagCameraRiseAt = nil
+            lagCameraRiseFirstAt = nil
+            lagCameraFallFirstAt = nil
+            lagCameraBrightFrames = 0
+            lagCameraDarkFrames = 0
+        }
+        guard let pulse = lagCameraPulseId, let riseTime = lagCameraRiseAt,
+              lagCameraOffAt > lagCameraCommandAt else {
+            lagCameraRejected += 1
+            return
+        }
+        let onDelay = (riseTime - lagCameraCommandAt) * 1000
+        let offDelay = (fallTime - lagCameraOffAt) * 1000
+        let expectedDuration = (lagCameraOffAt - lagCameraCommandAt) * 1000
+        let observedDuration = (fallTime - riseTime) * 1000
+        let brightEnough = lagCameraPeakLuminance - (lagCameraBaseline ?? 0) >= 65
+
+        // Two independently observed transitions should imply nearly the
+        // same transport delay. Reject flicker, exposure jumps and partial
+        // flashes instead of letting one lucky camera frame skew the median.
+        guard onDelay >= 0, onDelay <= 350,
+              offDelay >= 0, offDelay <= 350,
+              abs(offDelay - onDelay) <= 55,
+              abs(observedDuration - expectedDuration) <= 55,
+              brightEnough else {
+            lagCameraRejected += 1
+            lagCameraMessage = "Отброшен импульс: края вспышки не совпали"
+            return
+        }
+        registerVerifiedFlash(VerifiedFlash(
+            pulse: pulse, onDelayMS: onDelay, offDelayMS: offDelay
+        ))
+    }
+
     private func sampleLagCamera(_ frame: ARFrame, arrival: CFTimeInterval) {
-        guard lagTestActive, let brightness = centerCameraLuminance(frame.capturedImage) else { return }
-        lagCameraObservedFrames += 1
+        guard lagTestActive, let brightness = centerCameraLuminance(frame.capturedImage) else {
+            return
+        }
         let frameTime: CFTimeInterval =
             abs(arrival - frame.timestamp) < 5 ? frame.timestamp : arrival
+        guard let previous = lagCameraPreviousFrameTime.map({ $0 }),
+              frameTime > previous else {
+            lagCameraPreviousFrameTime = frameTime
+            return
+        }
+        let gap = frameTime - previous
+        lagCameraPreviousFrameTime = frameTime
+        lagCameraObservedFrames += 1
 
-        // Refresh baseline only after the TV has had time to return to black.
-        let safelyDark = !lagTestBright &&
-            (lagCameraOffAt == 0 || arrival - lagCameraOffAt > 0.35)
+        // A temporary camera stall invalidates a half-observed flash.
+        if gap > 0.075 && lagCameraPulseId != nil {
+            lagCameraRejected += 1
+            lagCameraPulseId = nil
+            lagCameraPendingPulse = nil
+            lagCameraRiseAt = nil
+        }
+
+        let safelyDark = !lagTestBright
+            && (lagCameraOffAt == 0 || arrival - lagCameraOffAt > 0.35)
         if safelyDark {
             if let dark = lagCameraBaseline {
                 lagCameraBaseline = dark * 0.94 + brightness * 0.06
@@ -433,49 +585,62 @@ struct FivePointSight {
         }
         let dark = lagCameraBaseline ?? brightness
         let contrast = brightness - dark
-        let threshold = max(18, min(44, dark * 0.24))
+        let brightThreshold = max(35, dark * 0.40)
+        let darkThreshold = max(12, dark * 0.18)
 
-        if let pulse = lagCameraPendingPulse, pulse > 0,
-           frameTime >= lagCameraCommandAt,
-           frameTime - lagCameraCommandAt < 0.60,
-           contrast >= threshold {
-            let measured = (frameTime - lagCameraCommandAt) * 1000
-            lagCameraPendingPulse = nil
-            // Drop false positives and extreme outliers. This value includes
-            // camera sensor timing and is NOT a direct TV input-lag rating.
-            if measured >= 0 && measured <= 600 {
-                lagCameraValidDelays.append(measured)
-                if lagCameraValidDelays.count > 24 {
-                    lagCameraValidDelays.removeFirst()
+        if lagCameraPulseId != nil && frameTime >= lagCameraCommandAt {
+            if lagCameraRiseAt == nil {
+                // A valid rising edge must persist for two camera frames.
+                if contrast >= brightThreshold
+                    && frameTime - lagCameraCommandAt <= 0.45 {
+                    if lagCameraBrightFrames == 0 {
+                        lagCameraRiseFirstAt = frameTime
+                    }
+                    lagCameraBrightFrames += 1
+                    lagCameraPeakLuminance = max(lagCameraPeakLuminance, brightness)
+                    if lagCameraBrightFrames >= 2 {
+                        lagCameraRiseAt = lagCameraRiseFirstAt
+                        lagCameraDarkFrames = 0
+                    }
+                } else {
+                    lagCameraBrightFrames = 0
+                    lagCameraRiseFirstAt = nil
                 }
-                let sorted = lagCameraValidDelays.sorted()
-                let n = sorted.count
-                let middle = n % 2 == 1
-                    ? sorted[n / 2]
-                    : (sorted[n / 2 - 1] + sorted[n / 2]) / 2
-                lagCameraSampleCount = n
-                lagCameraMedianMS = middle
-                lagCameraRangeMS = String(format: "%.0f–%.0f", sorted.first ?? 0, sorted.last ?? 0)
-                lagCameraMessage = n >= 8
-                    ? "Готово: результат приблизительный, пришли скриншот"
-                    : "Вспышка обнаружена, собираю измерения"
+            } else {
+                lagCameraPeakLuminance = max(lagCameraPeakLuminance, brightness)
+                // The other edge is observed AFTER the command to go black.
+                if lagCameraOffAt > lagCameraCommandAt
+                    && frameTime >= lagCameraOffAt {
+                    if contrast <= darkThreshold {
+                        if lagCameraDarkFrames == 0 {
+                            lagCameraFallFirstAt = frameTime
+                        }
+                        lagCameraDarkFrames += 1
+                        if lagCameraDarkFrames >= 2,
+                           let fall = lagCameraFallFirstAt {
+                            finishCameraPulse(with: fall)
+                        }
+                    } else {
+                        lagCameraDarkFrames = 0
+                        lagCameraFallFirstAt = nil
+                    }
+                }
             }
         }
 
-        lagCameraLastBright = brightness
         if arrival - lagCameraLastUpdateAt >= 0.25 {
             lagCameraLastUpdateAt = arrival
             lagCameraBrightness = brightness
             lagCameraDarkness = dark
             if lagCameraSampleCount == 0 {
-                if lagTestPulseIndex >= 4 {
-                    lagCameraMessage = "Нет импульсов! Наведи заднюю камеру прямо на ТВ, приблизься"
+                if lagTestPulseIndex >= 6 {
+                    lagCameraMessage = "Нет подтверждённых импульсов. Наведи камеру на большой белый прямоугольник."
                 } else if lagCameraObservedFrames < 10 {
-                    lagCameraMessage = "Получаю кадры ARKit, камера запускается"
+                    lagCameraMessage = "Камера запускается"
                 } else if lagTestPulseIndex == 0 {
-                    lagCameraMessage = "Камера активна. Начало вспышек после отсчёта"
+                    lagCameraMessage = "Подготовка: держи камеру на центре телевизора"
                 } else {
-                    lagCameraMessage = "Камера активна, ищу первый белый импульс"
+                    lagCameraMessage = "Ищу белую вспышку и её спад"
                 }
             }
         }
@@ -1990,7 +2155,8 @@ struct Phone: View {
                     LagFlashPanel(game: game, screenName: "IPHONE")
                         .frame(maxWidth: .infinity, maxHeight: 145)
                     VStack(spacing: 5) {
-                        Text("Найдено импульсов: \(game.lagCameraSampleCount)")
+                        Text("Подтверждено: \(game.lagCameraSampleCount) · отброшено: \(game.lagCameraRejected)")
+                            .font(.headline.bold())
                             .font(.headline.bold())
                         Text(game.lagCameraSampleCount > 0
                              ? String(format: "ЗАДЕРЖКА ≈ %.0f мс", game.lagCameraMedianMS)
@@ -1999,9 +2165,20 @@ struct Phone: View {
                             .foregroundStyle(game.lagCameraSampleCount > 0 ? .green : .orange)
                             .minimumScaleFactor(0.7)
                             .lineLimit(1)
+                        Text("Качество: \(game.lagCameraQuality)")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(game.lagCameraSampleCount >= 8 ? .green : .orange)
                         if game.lagCameraSampleCount > 1 {
-                            Text("Разброс: \(game.lagCameraRangeMS) мс")
+                            Text("Центральные 50%: \(game.lagCameraIQRMS) мс")
                                 .font(.caption.monospacedDigit())
+                            Text("Полный диапазон: \(game.lagCameraRangeMS) мс")
+                                .font(.caption.monospacedDigit())
+                            Text(String(format: "Вкл %.0f мс · выкл %.0f мс",
+                                         game.lagCameraOnMedianMS, game.lagCameraOffMedianMS))
+                                .font(.caption.monospacedDigit())
+                            Text("Последние (№ → мс): \(game.lagCameraRecentPulses)")
+                                .font(.caption2.monospacedDigit())
+                                .multilineTextAlignment(.center)
                         }
                         Text(String(format: "Камера: %.0f · фон: %.0f (яркость 0–255)",
                                     game.lagCameraBrightness, game.lagCameraDarkness))
