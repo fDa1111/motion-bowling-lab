@@ -58,3 +58,15 @@ The first iPhone recording confirms motion permission, ~60 Hz readings, accelera
 - The JSON WebSocket protocol remains `v:1` and is unchanged.
 
 Close and reopen the installed PWA to activate the new service worker. Look for **CONTROLLER V0.2**.
+
+## v0.3: explicit iPhone PWA update recovery
+
+An iPhone screen recording still showed the v0.1 sensor UI after v0.2 had been committed. This may be stale installed-PWA cache or deployment timing. Version 0.3 has:
+- Versioned URLs for CSS, controller and core JavaScript, so previously cached v0.1 assets cannot be silently reused on network refresh.
+- A visible **↻** button in the header for checking/installing updates and reopening the current URL with a fresh query.
+- A new service worker cache (v5), pre-caching both ordinary and versioned files and using online-first with offline fallback.
+- A visible `CONTROLLER V0.3` build marker.
+
+If the installed PWA remains on v0.1, open `https://fda1111.github.io/motion-bowling-lab/?app_version=0.3` **in Safari**, not inside the installed icon. Verify the v0.3 marker. If the installed icon is still stale, remove that Home Screen shortcut and add the updated Safari page again. Future updates can be checked with the ↻ button. Do not force reload during an active online game.
+
+The phone/PC WebSocket message format has **not** changed.
