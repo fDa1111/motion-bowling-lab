@@ -1,4 +1,4 @@
-import { estimateThrow, magnitude, normalizedAim, angleDifference, clamp, round, summarizeAxes } from './motion-core.mjs?v=0.5';
+import { estimateThrow, magnitude, normalizedAim, angleDifference, clamp, round, summarizeAxes, rotationRateVector, rotationMagnitude } from './motion-core.mjs?v=0.6';
 
 const $ = id => document.getElementById(id);
 const el = {
@@ -21,7 +21,7 @@ const state = {
   orientation: { alpha: null, beta: null, gamma: null }, centerGamma: 0,
   lastOrientationAt: 0, orientationAngularRate: 0,
   orientationRates: { alpha: 0, beta: 0, gamma: 0 }, diagnosticsHistory: [],
-  acceleration: { x: 0, y: 0, z: 0 }, rotation: { alpha: 0, beta: 0, gamma: 0 },
+  acceleration: { x: 0, y: 0, z: 0 }, rotation: { alpha: null, beta: null, gamma: null },
   sensorEvents: 0, sensorClock: performance.now(), sensorHz: 0, hasSensorData: false,
   holding: false, activePointer: null, samples: [], lastMotionSent: 0, lastRender: 0
 };
@@ -250,7 +250,7 @@ window.addEventListener('deviceorientation', event => {
 });
 window.addEventListener('devicemotion', event => {
   state.acceleration = sensorVector(event.acceleration);
-  state.rotation = sensorVector(event.rotationRate);
+  state.rotation = rotationRateVector(event.rotationRate);
   const now = performance.now();
   state.sensorEvents++;
   state.hasSensorData = true;
@@ -268,7 +268,7 @@ window.addEventListener('devicemotion', event => {
       state.lastMotionSent = now;
       send({ type: 'motion', seq: ++state.seq, t: Date.now(),
         aim: normalizedAim(state.orientation.gamma, state.centerGamma),
-        accel: round(magnitude(state.acceleration)), gyro: round(Math.max(magnitude(state.rotation), Math.abs(state.orientationAngularRate))), holding: true });
+        accel: round(magnitude(state.acceleration)), gyro: round(Math.max(rotationMagnitude(state.rotation), Math.abs(state.orientationAngularRate))), holding: true });
     }
   }
   renderSensor();
@@ -283,7 +283,7 @@ function renderSensor(force = false) {
   el.aimLabel.textContent = `${angle > 0 ? '+' : ''}${angle.toFixed(1)}°`;
   el.aimMarker.style.left = `calc(${(50 + normalized * 45).toFixed(1)}% - 11px)`;
   el.accel.textContent = magnitude(state.acceleration).toFixed(1);
-  el.rotation.textContent = Math.round(Math.max(magnitude(state.rotation), Math.abs(state.orientationAngularRate))).toString();
+  el.rotation.textContent = Math.round(Math.max(rotationMagnitude(state.rotation), Math.abs(state.orientationAngularRate))).toString();
   el.hz.textContent = String(state.sensorHz);
 }
 function startHold(event) {
@@ -322,7 +322,7 @@ function cancelHold(reason = '') {
 }
 function renderDiagnostics() {
   el.diagnostics.textContent = state.diagnosticsHistory.length
-    ? JSON.stringify({ version: '0.5', description: 'Signed degrees/sec in last 300ms before release; no room credentials',
+    ? JSON.stringify({ version: '0.6', description: 'Signed degrees/sec over last 300ms; gamma aim, inverse alpha spin; no room credentials',
       throws: state.diagnosticsHistory }, null, 2)
     : 'Пока нет записанных бросков. Выполни три броска для сравнения осей.';
 }
