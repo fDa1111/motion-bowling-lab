@@ -1,12 +1,12 @@
-/* Motion Bowling Lab: offline shell, v8. Keep controller code up to date. */
-const CACHE = 'motion-bowling-shell-v8';
+/* Motion Bowling Lab: offline shell, v9. Keep controller code up to date. */
+const CACHE = 'motion-bowling-shell-v9';
 const PREFIX = 'motion-bowling-shell-';
 const ASSETS = [
   './', './index.html', './manifest.webmanifest', './icon.svg',
   './icon-192.png', './icon-512.png',
   './styles.css', './controller.mjs', './motion-core.mjs', './pwa.js',
-  './styles.css?v=0.6', './controller.mjs?v=0.6',
-  './motion-core.mjs?v=0.6', './pwa.js?v=0.6'
+  './styles.css?v=0.7', './controller.mjs?v=0.7',
+  './motion-core.mjs?v=0.7', './pwa.js?v=0.7'
 ];
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(ASSETS)).then(() => self.skipWaiting()));
