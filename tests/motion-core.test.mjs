@@ -1,32 +1,43 @@
-import test from 'node:test';import assert from 'node:assert/strict';import {angleDifference,normalizedAim,estimateThrow} from '../motion-core.mjs';test('aim calibration',( )=>{assert.equal(normalizedAim(10,10),0);assert.equal(normalizedAim(24,10),0.2);assert.equal(angleDifference(2,358),4);});test('no samples',( )=>assert.equal(estimateThrow([],1000,0,0).power,0.025));test('stronger swing',( )=>assert.ok(estimateThrow([{t:960,accel:{x:12,y:0,z:0},rotation:{alpha:0}}],1000,0,0).power>estimateThrow([{t:960,accel:{x:1,y:0,z:0},rotation:{alpha:0}}],1000,0,0).power));
-
-test('moderate phone tilt does not pin aim at 100 percent', () => {
-  assert.equal(normalizedAim(-28, 4.6), -0.466);
-  assert.ok(normalizedAim(40, 4.6) < 0.6);
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {angleDifference,normalizedAim,estimateThrow} from '../motion-core.mjs';
+const sample = (t,accel,rate=0) => ({t,accel:{x:accel,y:0,z:0},rotation:{alpha:180,beta:0,gamma:0},orientationRate:rate});
+test('aim calibrates and avoids premature hard stops',()=>{
+ assert.equal(normalizedAim(10,10),0);
+ assert.equal(normalizedAim(29,10),0.2);
+ assert.equal(angleDifference(2,358),4);
+ assert.ok(normalizedAim(83,0)<1);
+ assert.equal(normalizedAim(150,0),1);
 });
-
-test('spin can use orientation rate if iOS rotationRate axes are zero', () => {
-  const samples = [
-    {t:960,accel:{x:2,y:1,z:0},rotation:{alpha:0,beta:0,gamma:0},orientationRate:-85},
-    {t:977,accel:{x:4,y:1,z:0},rotation:{alpha:0,beta:0,gamma:0},orientationRate:-120},
-  ];
-  const r = estimateThrow(samples, 1000, -25, 5);
-  assert.ok(r.spin < -0.4 && r.spin >= -1);
-  assert.ok(r.aim < 0 && r.aim > -1);
+test('no readings give a near-zero throw and no spin',()=>{
+ const r=estimateThrow([],1000,0,0);assert.equal(r.power,.04);assert.equal(r.spin,0);assert.equal(r.features.sampleCount,0);
 });
-
-test('stationary phone does not invent spin', () => {
-  const samples = [{t:970,accel:{x:0,y:0,z:0},rotation:{alpha:0,beta:0,gamma:0},orientationRate:0}];
-  assert.equal(estimateThrow(samples,1000,0,0).spin,0);
+test('power is monotonic and does not saturate on normal motion',()=>{
+ const low=estimateThrow([sample(980,3)],1000,0,0);
+ const med=estimateThrow([sample(980,17)],1000,0,0);
+ const high=estimateThrow([sample(980,29)],1000,0,0);
+ assert.ok(low.power<med.power && med.power<high.power);
+ assert.ok(high.power<.9);
 });
-
-test('release timing matters: old spike is discounted', () => {
-  const samples=[{t:350,accel:{x:12,y:0,z:0},rotation:{alpha:0}}];
-  assert.ok(estimateThrow(samples,400,0,0).power > estimateThrow(samples,950,0,0).power);
+test('old swing peak is discounted when release is late',()=>{
+ const s=[sample(350,20)];assert.ok(estimateThrow(s,400,0,0).power>estimateThrow(s,950,0,0).power);
 });
-
-test('spin follows native angular rate where present', () => {
-  const samples=[{t:990,accel:{x:1,y:2,z:3},rotation:{alpha:320}}];
-  const r=estimateThrow(samples,1000,10,0);
-  assert.ok(r.spin>0 && r.spin<=1 && r.power<=1 && r.aim<=1);
+test('spin uses sideways orientation and is signed',()=>{
+ const neg=estimateThrow([sample(980,9,-210)],1000,0,0);
+ const pos=estimateThrow([sample(980,9,210)],1000,0,0);
+ assert.ok(neg.spin<-.4 && pos.spin>.4);
+ assert.ok(neg.spin>-.8 && pos.spin<.8);
+});
+test('no twist avoids invented spin even during forward motion',()=>{
+ const r=estimateThrow([sample(980,9,0)],1000,0,0);
+ assert.equal(r.spin,0);
+});
+test('gamma-rate fallback works without orientation stream',()=>{
+ const s=[{t:990,accel:{x:8,y:0,z:0},rotation:{alpha:200,gamma:-120},orientationRate:null}];
+ assert.ok(estimateThrow(s,1000,0,0).spin<0);
+});
+test('alpha-only fallback is intentionally weak',()=>{
+ const s=[{t:990,accel:{x:8,y:0,z:0},rotation:{alpha:200,gamma:0},orientationRate:null}];
+ const r=estimateThrow(s,1000,0,0);
+ assert.ok(r.spin>0 && r.spin<.2);
 });
