@@ -19,3 +19,14 @@ test('stationary phone does not invent spin', () => {
   const samples = [{t:970,accel:{x:0,y:0,z:0},rotation:{alpha:0,beta:0,gamma:0},orientationRate:0}];
   assert.equal(estimateThrow(samples,1000,0,0).spin,0);
 });
+
+test('release timing matters: old spike is discounted', () => {
+  const samples=[{t:350,accel:{x:12,y:0,z:0},rotation:{alpha:0}}];
+  assert.ok(estimateThrow(samples,400,0,0).power > estimateThrow(samples,950,0,0).power);
+});
+
+test('spin follows native angular rate where present', () => {
+  const samples=[{t:990,accel:{x:1,y:2,z:3},rotation:{alpha:320}}];
+  const r=estimateThrow(samples,1000,10,0);
+  assert.ok(r.spin>0 && r.spin<=1 && r.power<=1 && r.aim<=1);
+});
